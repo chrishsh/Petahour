@@ -1,0 +1,214 @@
+-- | Structured errors of Petahour Labs (BUILD_SPEC b.4, `Labs.Errors`).
+--
+-- Canton concept: Daml 3.x replaces exceptions by `failWithStatus`, which aborts the
+-- transaction with a `FailureStatus`:
+--   * `errorId`   a stable machine id, here always `labs/<Name>`, where `<Name>` is the
+--                 Solidity custom error of the EVM PoC when there is one;
+--   * `category`  a Canton error category the client uses to decide whether retrying can
+--                 help: `invalidArgument` (the request itself is wrong; never retry) or
+--                 `failedPrecondition` (wrong for the current ledger state; may succeed
+--                 after the state changes);
+--   * `message`   the short name;
+--   * `meta`      numeric details as decimal text, e.g. [("requested","81"),("available","80")].
+-- The participant returns it to the client as a gRPC / JSON API error, so the Python client
+-- maps the id through ONE table (`errorTable` below = BUILD_SPEC b.4 table) to its action.
+--
+-- Two forms are provided:
+--   * hard failure (`labsFail`, `labsFailM`, `labsRequire`): aborts the transaction;
+--   * soft rejection (`Rejection`, `reject`): an `Either` value, used by Lenient batches to
+--     reject one item and continue with the others.
+--
+-- Strictness note: Daml evaluates function arguments eagerly, so a pure failure such as
+-- `labsFail ...` must only appear in a lazily evaluated position (a branch of `if` / `case`
+-- or a guard). Inside `Update` use `labsFailM` / `labsRequire`, which defer the failure.
+module Labs.Errors
+  ( Rejection(..)
+  , labsId
+  , labsName
+  , labsStatus
+  , labsFail
+  , labsFailM
+  , labsFailC
+  , labsRequire
+  , labsRequireC
+  , reject
+  , rejectWhen
+  , raiseRejection
+  , orFail
+  , errorTable
+  , categoryOf
+  , isKnownErrorId
+  , invalidArgument
+  , failedPrecondition
+  ) where
+
+import DA.Fail
+import DA.Optional (fromOptional)
+import qualified DA.Text as T
+import qualified DA.TextMap as TextMap
+
+-- | A soft rejection of one batch item (Lenient mode). `errorId` is the full `labs/<Name>`.
+data Rejection = Rejection with
+    errorId : Text
+    meta : [(Text, Text)]
+  deriving (Eq, Show)
+
+-- | Normalise to the full id: `labsId "ZeroAmount" == labsId "labs/ZeroAmount" == "labs/ZeroAmount"`.
+labsId : Text -> Text
+labsId n = if T.isPrefixOf "labs/" n then n else "labs/" <> n
+
+-- | The short name: `labsName "labs/ZeroAmount" == "ZeroAmount"`.
+labsName : Text -> Text
+labsName n = fromOptional n (T.stripPrefix "labs/" n)
+
+-- | The `FailureStatus` for `labs/<name>` (BUILD_SPEC b.4:
+-- `FailureStatus ("labs/" <> name) cat name (TextMap.fromList meta)`).
+labsStatus : Text -> FailureCategory -> [(Text, Text)] -> FailureStatus
+labsStatus name cat meta = FailureStatus with
+  errorId = labsId name
+  category = cat
+  message = labsName name
+  meta = TextMap.fromList meta
+
+-- | Pure hard failure with an explicit category (spec signature).
+labsFail : Text -> FailureCategory -> [(Text, Text)] -> a
+labsFail name cat meta = failWithStatusPure (labsStatus name cat meta)
+
+-- | Pure hard failure with the category taken from `errorTable`.
+labsFailC : Text -> [(Text, Text)] -> a
+labsFailC name meta = labsFail name (categoryOf name) meta
+
+-- | Monadic hard failure (deferred; safe with `when` / `unless`).
+labsFailM : ActionFailWithStatus m => Text -> FailureCategory -> [(Text, Text)] -> m a
+labsFailM name cat meta = failWithStatus (labsStatus name cat meta)
+
+-- | `labsRequire ok name cat meta` aborts with `labs/<name>` unless `ok`.
+labsRequire : ActionFailWithStatus m => Bool -> Text -> FailureCategory -> [(Text, Text)] -> m ()
+labsRequire ok name cat meta = if ok then pure () else failWithStatus (labsStatus name cat meta)
+
+-- | `labsRequire` with the category from `errorTable`.
+labsRequireC : ActionFailWithStatus m => Bool -> Text -> [(Text, Text)] -> m ()
+labsRequireC ok name meta = labsRequire ok name (categoryOf name) meta
+
+-- | Soft rejection (spec signature): `reject "IntentExpired" []`.
+reject : Text -> [(Text, Text)] -> Either Rejection b
+reject name meta = Left Rejection with errorId = labsId name; meta
+
+-- | `Left (Rejection ..)` when the condition holds, `Right ()` otherwise.
+rejectWhen : Bool -> Text -> [(Text, Text)] -> Either Rejection ()
+rejectWhen bad name meta = if bad then reject name meta else Right ()
+
+-- | Turn a soft rejection into a hard failure (Strict batches), with the table category.
+raiseRejection : Rejection -> a
+raiseRejection r = labsFail r.errorId (categoryOf r.errorId) r.meta
+
+-- | Unwrap an `Either Rejection`, failing hard on `Left` (Strict mode).
+orFail : Either Rejection a -> a
+orFail (Left r) = raiseRejection r
+orFail (Right a) = a
+
+-- | The b.4 error-id table: every `labs/*` id with its category. The Python client's
+-- retry map (`errors.py`, E2) is keyed by the same ids. Ids whose spec category is
+-- "mixed" are pinned here; the core stub (`Petahour.Errors`) raises the same ids with the
+-- same categories.
+errorTable : [(Text, FailureCategory)]
+errorTable =
+  -- Solidity-derived
+  [ ("labs/NotEligible", failedPrecondition)
+  , ("labs/ZeroAmount", invalidArgument)
+  , ("labs/InsufficientLiquidity", failedPrecondition)
+  , ("labs/InsufficientCollateral", failedPrecondition)
+  , ("labs/PositionHealthy", failedPrecondition)
+  , ("labs/InvalidFee", invalidArgument)
+  , ("labs/InvalidYield", invalidArgument)
+  , ("labs/InvalidLicence", invalidArgument)
+  , ("labs/LicenceUnpaid", failedPrecondition)
+  , ("labs/StillHasValue", failedPrecondition)
+  , ("labs/BadExpiry", failedPrecondition)
+  , ("labs/NotAttested", failedPrecondition)
+  , ("labs/SkuMismatch", failedPrecondition)
+  , ("labs/ExceedsPhysicalCapacity", failedPrecondition)
+  , ("labs/ReceiptExpired", failedPrecondition)
+  , ("labs/WrongSku", failedPrecondition)
+  , ("labs/NonPositive", invalidArgument)
+  , ("labs/DayNotIncreasing", failedPrecondition)
+  , ("labs/DeviationTooLarge", failedPrecondition)
+  , ("labs/QuorumNotMet", invalidArgument)
+  , ("labs/BadPrice", failedPrecondition)
+  , ("labs/StalePrice", failedPrecondition)
+  , ("labs/ExceededMaxWithdraw", failedPrecondition)
+  , ("labs/ExceededMaxRedeem", failedPrecondition)
+  , ("labs/InsufficientShares", failedPrecondition)
+  , ("labs/InsufficientCollateralBalance", failedPrecondition)
+  , ("labs/InsufficientIdle", failedPrecondition)
+  , ("labs/FirstLossUnderflow", failedPrecondition)
+  , ("labs/InsufficientSupplyShares", failedPrecondition)
+  , ("labs/NotCurator", failedPrecondition)
+  , ("labs/NotTreasury", failedPrecondition)
+  -- Canton-new (oracle, attestation, receipts)
+  , ("labs/AsOfNotIncreasing", failedPrecondition)
+  , ("labs/FutureAsOf", failedPrecondition)
+  , ("labs/StaleSubmission", failedPrecondition)
+  , ("labs/KeysetMismatch", failedPrecondition)
+  , ("labs/AttestationReplay", failedPrecondition)
+  , ("labs/BadValidity", invalidArgument)
+  , ("labs/AttestationStale", failedPrecondition)
+  , ("labs/BailmentMismatch", failedPrecondition)
+  , ("labs/BucketMismatch", failedPrecondition)
+  , ("labs/AlreadyRegistered", failedPrecondition)
+  -- Canton-new (KYC, fixes edge 12)
+  , ("labs/ScreeningNotClear", failedPrecondition)
+  , ("labs/InstitutionalOnly", failedPrecondition)
+  , ("labs/FrozenParty", failedPrecondition)
+  -- Canton-new (batching)
+  , ("labs/SeqMismatch", failedPrecondition)
+  , ("labs/LedgerTimeSkew", failedPrecondition)
+  , ("labs/TimeRegression", failedPrecondition)
+  , ("labs/BatchOrderViolation", invalidArgument)
+  , ("labs/BatchTooLarge", invalidArgument)
+  , ("labs/DelegationInactive", invalidArgument)
+  , ("labs/PoolMismatch", invalidArgument)
+  -- Canton-new (intents and allocations)
+  , ("labs/IntentExpired", failedPrecondition)
+  , ("labs/IntentQuotaExceeded", failedPrecondition)
+  , ("labs/IntentsPaused", failedPrecondition)
+  , ("labs/AllocationMismatch", failedPrecondition)
+  , ("labs/RequestedAtSkew", failedPrecondition)
+  , ("labs/BadDeadline", failedPrecondition)
+  , ("labs/SlippageExceeded", failedPrecondition)
+  , ("labs/AllocationLocked", failedPrecondition)
+  -- Canton-new invariants (hard in both modes)
+  , ("labs/ReserveMismatch", failedPrecondition)
+  , ("labs/TrancheSumMismatch", failedPrecondition)
+  , ("labs/NegativeState", failedPrecondition)
+  -- kernel
+  , ("labs/MathOverflow", invalidArgument)
+  , ("labs/MathDomain", invalidArgument)
+  , ("labs/OffGrid", invalidArgument)
+  -- escape lanes
+  , ("labs/EscapeNotOpen", failedPrecondition)
+  -- cash
+  , ("labs/CashInputMismatch", failedPrecondition)
+  , ("labs/InsufficientCash", failedPrecondition)
+  , ("labs/InsufficientTreasuryCash", failedPrecondition)
+  -- governance (b.5, b.6) and hardened mode (b.9.12)
+  , ("labs/NotMember", failedPrecondition)
+  , ("labs/VoteThreshold", failedPrecondition)
+  , ("labs/VoteExpired", failedPrecondition)
+  , ("labs/FirstLossNotice", failedPrecondition)
+  , ("labs/FirstLossLocked", failedPrecondition)
+  , ("labs/SettleNotScheduled", failedPrecondition)
+  , ("labs/FirstLossTooThin", failedPrecondition)
+  -- first-loss generations (b.9.6 OpFirstLossWithdraw / HkBurnStale), added by E1.3
+  , ("labs/GenerationStale", failedPrecondition)
+  ]
+
+-- | Category of an id (short or full form). Unknown ids default to `failedPrecondition`.
+categoryOf : Text -> FailureCategory
+categoryOf name = fromOptional failedPrecondition (lookup (labsId name) errorTable)
+
+-- | True for ids listed in `errorTable`.
+isKnownErrorId : Text -> Bool
+isKnownErrorId name = case lookup (labsId name) errorTable of
+  Some _ -> True
+  None -> False

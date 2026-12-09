@@ -1,0 +1,341 @@
+-- | T-LEND (BUILD_SPEC c, LendingTest): the lending market of one pool, on pure state.
+--
+-- Every test starts from fixture F-LEND (senior1 10,000; junior1 first-loss 2,000; the
+-- curator allocates 12,000; borrower1 posts 1,000 GPU-hours; TCPI 3.68 printed at start)
+-- and drives `Labs.Pool.Logic.step` through the `Test.PoolPure` harness. The expected
+-- numbers are the Solidity `Labs.t.sol` assertions, atom for atom.
+--
+-- T-LEND-16 (holding offers by outsiders) and T-LEND-17 (who may exercise
+-- `PoolLedger_ApplyBatch` / `Batch_Apply`) are authorization properties of templates,
+-- which a pure function cannot express. They run on the ledger (E1.4a) through the
+-- `Test.Setup` pool harness, imported qualified as `S` because `Test.PoolPure` uses some
+-- of the same helper names (`publish`, `assertAtoms`, `defaultParams`) for pure state.
+module Test.Lending where
+
+import Daml.Script
+import DA.Foldable (forA_)
+import Labs.Governance (Batch_Apply(..))
+import Labs.Pool.Holding (HoldingOffer_Accept(..), HoldingOffer_Withdraw(..), Holding_Merge(..), Holding_OfferTransfer(..), Holding_Split(..), TrancheHolding_Burn(..))
+import Labs.Pool.Intent (IntentOp(..))
+import Labs.Pool.Ledger (PoolLedger_ApplyBatch(..))
+import Labs.Types (BatchMode(..), Mode(..), Tranche(..))
+import qualified Test.Setup as S
+
+import Labs.Math
+import Labs.Pool.Logic
+import Labs.Pool.State
+import Test.PoolPure
+
+-- | 1,000 GPU-hours at 3.68 x 84% x 62.5% LLTV = 1,932.000000 USD (inclusive), and one
+-- GPU-hour is worth 3,091,200 atoms (3.0912 USD) at the haircut.
+t_lend_01_borrowUpToLltv : Script ()
+t_lend_01_borrowUpToLltv = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  q <- quoteNow sim
+  assertAtoms "one GPU-hour at the haircut" 3091200.0 (oracleValue RoundDown 1000000000000000000.0 q.price36)
+  assertAtoms "maxBorrow" 1932000000.0 (maxBorrow sim.params (positionOf sim cast.borrower1) q sim.now)
+  (sim1, plan) <- ok "borrow 1,932" (borrow cast.borrower1 1932.0 sim)
+  assertAtoms "origination fee 9.66" (usd 9.66) plan.fee
+  assertAtoms "borrower receives 1,922.34" (usd 1922.34) (walletOf sim1 cast.borrower1)
+  assertAtoms "treasury cash" (usd 9.66) sim1.state.treasury.cash
+  assertAtoms "debt" (usd 1932.0) (debt sim1 cast.borrower1)
+
+t_lend_02_cannotBorrowAboveLltv : Script ()
+t_lend_02_cannotBorrowAboveLltv = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  _ <- rejected "InsufficientCollateral" (borrowAtoms cast.borrower1 1932000001.0 sim)
+  pure ()
+
+-- | 12% on 1,000 for a year: debt 1,120.000000 and the vault's market claim +120.
+-- BUILD_SPEC says "+120.000000 (exact)", but Morpho's virtual shares (VS = 1e6, VA = 1)
+-- floor the vault's claim to 12,119,999,999 atoms: 119,999,999 is what Solidity computes
+-- too (its test allows 2 atoms). Solidity decides, so this test uses its tolerance.
+t_lend_03_interestAccruesToSeniorVault : Script ()
+t_lend_03_interestAccruesToSeniorVault = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  let before = vaultSupplyAssets sim1.params sim1.state.market sim1.now
+      sim2 = warp (365 * day) sim1
+      after = vaultSupplyAssets sim2.params sim2.state.market sim2.now
+  assertAtoms "debtOf after a year" (usd 1120.0) (debt sim2 cast.borrower1)
+  assertNear "vault supply assets +120" 2.0 (usd 120.0) (after - before)
+  assertAtoms "the virtual-share floor" 119999999.0 (after - before)
+  -- the Solidity view: the senior tranche is 10,120 (the first-loss tranche is below its hurdle)
+  assertNear "vault.totalAssets" 2.0 (usd 10120.0) (totalAssets sim2)
+
+t_lend_04_repayAndWithdrawCollateral : Script ()
+t_lend_04_repayAndWithdrawCollateral = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  let b = cast.borrower1
+  sim1 <- ok_ "borrow" (borrow b 1000.0 sim)
+  (sim2, plan) <- ok "repay" (act sim1 b (PRepay (usd 1000.0)))
+  assertAtoms "repaid" (usd 1000.0) plan.repaid
+  assertAtoms "debt" 0.0 (debt sim2 b)
+  assertAtoms "borrow shares" 0.0 (positionOf sim2 b).borrowShares
+  (sim3, _) <- ok "withdraw collateral" (act sim2 b (PWithdrawCollateral (hoursA 1000)))
+  let pos = positionOf sim3 b
+  assertAtoms "collateral" 0.0 pos.collateral
+  assertAtoms "borrow shares" 0.0 pos.borrowShares
+
+-- | Debt 1,000 needs 1,000 / (3.0912 x 0.625) = 517.6 GPU-hours; 600 of 1,000 cannot go.
+t_lend_05_cannotWithdrawCollateralBackingDebt : Script ()
+t_lend_05_cannotWithdrawCollateralBackingDebt = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  _ <- rejected "InsufficientCollateral" (act sim1 cast.borrower1 (PWithdrawCollateral (hoursA 600)))
+  _ <- rejected "InsufficientCollateral" (act sim1 cast.borrower1 (PWithdrawCollateral (hoursA 1000)))
+  -- 400 GPU-hours leave 600 x 3.0912 x 0.625 = 1,159.20 of borrowing power: allowed
+  _ <- ok "withdraw 400 h" (act sim1 cast.borrower1 (PWithdrawCollateral (hoursA 400)))
+  pure ()
+
+t_lend_06_healthyPositionCannotBeLiquidated : Script ()
+t_lend_06_healthyPositionCannotBeLiquidated = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  _ <- rejected "PositionHealthy"
+         (actOn sim1 (Some cast.liquidator) cast.borrower1 (PLiquidate (hoursA 1000) (usd 2000.0)))
+  pure ()
+
+-- | The print is 2 days old plus one second: every price-dependent operation fails closed.
+t_lend_07_borrowFailsClosedOnStaleOracle : Script ()
+t_lend_07_borrowFailsClosedOnStaleOracle = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  rej <- rejected "StalePrice" (borrowAtoms cast.borrower1 1.0 (warp (2 * day + 1) sim))
+  assertRejMeta rej [("age", "172801"), ("maxStaleness", "172800")]
+  -- exactly 2 days old is still fresh
+  _ <- ok "borrow at 2 d" (borrowAtoms cast.borrower1 1.0 (warp (2 * day) sim))
+  pure ()
+
+t_lend_08_nonAllowlistedCannotSupplyOrLiquidate : Script ()
+t_lend_08_nonAllowlistedCannotSupplyOrLiquidate = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  _ <- rejected "NotEligible" (seniorDeposit cast.outsider 1.0 sim)
+  _ <- rejected "NotEligible" (flDeposit cast.outsider 1.0 sim)
+  _ <- rejected "NotEligible"
+         (actOn sim (Some cast.outsider) cast.borrower1 (PLiquidate 1.0 (usd 1.0)))
+  pure ()
+
+-- | TCPI -20%: seize half the collateral. repaid = ceil(ceil(seized x price36 / 1e36) x
+-- 1e18 / incentive) = ceil(1,236,480,000 x 1e18 / 1.126760563380281690e18) = 1,097,376,001.
+t_lend_09_partialLiquidationRestoresSolvencyPath : Script ()
+t_lend_09_partialLiquidationRestoresSolvencyPath = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  let b = cast.borrower1
+  sim1 <- ok_ "borrow" (borrow b 1900.0 sim)
+  let sim2 = publish (3.68 * 0.8) False sim1
+  q <- quoteNow sim2
+  let seized = hoursA 500
+      expected = mulDivCeil (mulDivReduced RoundUp seized q.price36 1000000000000000000000000000000000000.0)
+                   1000000000000000000.0 sim2.params.incentiveWad
+  assertAtoms "reference repaid" 1097376001.0 expected
+  (sim3, plan) <- ok "liquidate half" (actOn sim2 (Some cast.liquidator) b (PLiquidate seized (usd 2000.0)))
+  assertAtoms "repaid" expected plan.repaid
+  assertAtoms "seized" seized plan.seizedHourAtoms
+  assertAtoms "no bad debt" 0.0 sim3.state.market.badDebtTotal
+  assertAtoms "collateral left" (hoursA 500) (positionOf sim3 b).collateral
+  assertAtoms "debt falls by the repayment" (usd 1900.0 - expected) (debt sim3 b)
+  -- the liquidator paid exactly the repayment
+  assertAtoms "liquidator cash" (negate expected) (walletOf sim3 cast.liquidator)
+
+-- | Shared by T-LEND-10 and T-LEND-12: borrow 1,932, TCPI -60% (emergency), liquidate all.
+crashAtFortyPercent : Cast -> Script (Sim, Sim)
+crashAtFortyPercent cast = do
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1932.0 sim)
+  let sim2 = publish (3.68 * 0.4) True sim1
+  sim3 <- ok_ "liquidate all"
+            (actOn sim2 (Some cast.liquidator) cast.borrower1 (PLiquidate (hoursA 1000) (usd 2000.0)))
+  pure (sim1, sim3)
+
+t_lend_10_crash_firstLossProtectsSeniorDepositors : Script ()
+t_lend_10_crash_firstLossProtectsSeniorDepositors = do
+  cast <- allocateCast
+  (before, after) <- crashAtFortyPercent cast
+  let badDebt = after.state.market.badDebtTotal
+  check "collateral fell short of the debt" (badDebt > 0.0)
+  -- repaid 1,097,376,001, so the bad debt is the rest of the 1,932 debt
+  assertAtoms "bad debt" (usd 1932.0 - 1097376001.0) badDebt
+  let seniorBefore = seniorValue before cast.senior1
+      juniorBefore = flValue before cast.junior1
+  assertNear "senior unhurt" 2.0 seniorBefore (seniorValue after cast.senior1)
+  assertNear "junior took it" 2.0 (juniorBefore - badDebt) (flValue after cast.junior1)
+  settled <- ok_ "settle" (settleNow after)
+  assertNear "still whole" 2.0 seniorBefore (seniorValue settled cast.senior1)
+  assertNear "still charged" 2.0 (juniorBefore - badDebt) (flValue settled cast.junior1)
+  assertAtoms "badDebtCovered" badDebt settled.state.vault.badDebtCovered
+
+-- | The junior withdraws 1,900 first, then TCPI -90%: the tranche covers only its 100.
+t_lend_11_lossBeyondTrancheReachesSenior : Script ()
+t_lend_11_lossBeyondTrancheReachesSenior = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1932.0 sim)
+  sim2 <- ok_ "junior withdraws 1,900" (flWithdraw cast.junior1 1900.0 sim1)
+  let sim3 = publish (3.68 * 0.1) True sim2
+  sim4 <- ok_ "liquidate all"
+            (actOn sim3 (Some cast.liquidator) cast.borrower1 (PLiquidate (hoursA 1000) (usd 2000.0)))
+  sim5 <- ok_ "settle" (settleNow sim4)
+  assertAtoms "only what the tranche holds" (usd 100.0) sim5.state.vault.badDebtCovered
+  check "the remaining loss lands on senior" (totalAssets sim5 < usd 10000.0)
+  assertAtoms "first-loss claim" 0.0 (firstLossClaim sim5)
+
+t_lend_12_coverIsIdempotent : Script ()
+t_lend_12_coverIsIdempotent = do
+  cast <- allocateCast
+  (_, after) <- crashAtFortyPercent cast
+  once <- ok_ "settle" (settleNow after)
+  twice <- ok_ "settle again" (settleNow once)
+  assertAtoms "badDebtCovered" once.state.vault.badDebtCovered twice.state.vault.badDebtCovered
+  assertAtoms "badDebtBooked" once.state.vault.badDebtBooked twice.state.vault.badDebtBooked
+  assertAtoms "firstLossClaim" (firstLossClaim once) (firstLossClaim twice)
+
+-- | All 12,000 is in the market (idle 0): a 5,000 withdrawal pulls it back in the same step.
+t_lend_13_vaultWithdrawPullsFromMarket : Script ()
+t_lend_13_vaultWithdrawPullsFromMarket = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  assertAtoms "idle" 0.0 sim.state.vault.idle
+  (sim1, plan) <- ok "withdraw 5,000" (seniorWithdraw cast.senior1 5000.0 sim)
+  assertAtoms "payout" (usd 5000.0) plan.payout
+  assertAtoms "lender cash" (usd 5000.0) (walletOf sim1 cast.senior1 - walletOf sim cast.senior1)
+  assertAtoms "idle still 0" 0.0 sim1.state.vault.idle
+  assertAtoms "market claim" (usd 7000.0) (vaultSupplyAssets sim1.params sim1.state.market sim1.now)
+
+t_lend_14_theCuratorCanBringMoneyBackFromTheMarket : Script ()
+t_lend_14_theCuratorCanBringMoneyBackFromTheMarket = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "deallocate" (act sim cast.curator (PCuratorDeallocate (usd 3000.0)))
+  assertAtoms "idle" (usd 3000.0) sim1.state.vault.idle
+  assertAtoms "moving cash changes nobody's value" (usd 10000.0) (totalAssets sim1)
+  assertAtoms "first-loss claim" (usd 2000.0) (firstLossClaim sim1)
+
+t_lend_15_onlyTheCuratorMovesMoneyToAndFromTheMarket : Script ()
+t_lend_15_onlyTheCuratorMovesMoneyToAndFromTheMarket = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  _ <- rejected "NotCurator" (act sim cast.senior1 (PCuratorAllocate 1.0))
+  _ <- rejected "NotCurator" (act sim cast.senior1 (PCuratorDeallocate 1.0))
+  _ <- rejected "NotCurator" (act sim cast.treasury (PCuratorAllocate 1.0))
+  pure ()
+
+-- | Not in the Solidity suite: the kernel's invariant check holds after every F-LEND step
+-- and a full borrow / accrue / repay cycle leaves the pool consistent.
+t_lend_90_kernelInvariantsHoldThroughALoanCycle : Script ()
+t_lend_90_kernelInvariantsHoldThroughALoanCycle = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1500.0 sim)
+  let sim2 = publish 3.68 False (warp (100 * day) sim1)
+  sim3 <- ok_ "repay all" (repayAll cast.borrower1 sim2)
+  assertAtoms "debt" 0.0 (debt sim3 cast.borrower1)
+  check "invariants" (invariantViolation sim3.params sim3.now sim3.state (positionOf sim3 cast.borrower1) == None)
+  let w = wf sim3
+  assertAtoms "tranches add up" w.pool (w.senior + w.firstLoss)
+  check "no negative field" (allNonNegative sim3.state.market sim3.state.vault)
+
+-- ---------------------------------------------------------------------------------------
+-- Ledger-level (E1.4a): who may move tranche shares and pool money
+-- ---------------------------------------------------------------------------------------
+
+-- | T-LEND-16: tranche shares are restricted like the Solidity ERC-20 allow-list. A
+-- senior holding offered to `outsider` (never screened) cannot be accepted: the outsider
+-- has no credential, and another member's credential is refused (NotEligible). A frozen
+-- member cannot accept either, even with its own valid credential.
+t_lend_16_vaultSharesAreRestricted : Script ()
+t_lend_16_vaultSharesAreRestricted = script do
+  w <- S.setupWorld Parity S.defaultParams
+  _ <- S.single w w.senior1 (OpSeniorDeposit 1000.0)
+  hs <- S.holdingsIn w S.defaultPoolId w.senior1 Senior
+  h <- case hs of
+    [(h, _)] -> pure h
+    _ -> abort "expected one senior holding"
+  offer <- submit w.senior1 do exerciseCmd h Holding_OfferTransfer with newOwner = w.outsider
+  -- (a) the outsider presents another member's credential (disclosed by compliance)
+  anyoneCred <- S.credentialCidOf w w.anyone
+  Some credD <- queryDisclosure w.compliance anyoneCred
+  (fcid, fd) <- S.freezeDisclosure w
+  S.expectLabsErrorMeta "NotEligible" [("who", partyToText w.outsider), ("reason", "credentialOfAnotherParty")]
+    (trySubmit (actAs w.outsider <> disclose fd <> disclose credD)
+      (exerciseCmd offer HoldingOffer_Accept with credentialCid = anyoneCred; freezeCid = fcid))
+  -- (b) senior1 takes the shares back and offers them to senior2, who is then frozen
+  submit w.senior1 do exerciseCmd offer HoldingOffer_Withdraw
+  S.assertEqual "shares back with senior1" 1 . length =<< S.holdingsIn w S.defaultPoolId w.senior1 Senior
+  hs2 <- S.holdingsIn w S.defaultPoolId w.senior1 Senior
+  h2 <- case hs2 of
+    [(h2, _)] -> pure h2
+    _ -> abort "expected one senior holding after the withdrawal"
+  offer2 <- submit w.senior1 do exerciseCmd h2 Holding_OfferTransfer with newOwner = w.senior2
+  _ <- S.expectOk "freeze senior2" (S.tryFreeze w w.senior2)
+  cred2 <- S.credentialCidOf w w.senior2
+  (fcid2, fd2) <- S.freezeDisclosure w
+  S.expectLabsErrorMeta "NotEligible" [("who", partyToText w.senior2), ("reason", "frozen")]
+    (trySubmit (actAs w.senior2 <> disclose fd2)
+      (exerciseCmd offer2 HoldingOffer_Accept with credentialCid = cred2; freezeCid = fcid2))
+  S.assertEqual "senior2 holds nothing" 0.0 =<< S.sharesIn w S.defaultPoolId w.senior2 Senior
+
+-- | T-LEND-17: only the pool's batch moves pool money, and only through the batcher's
+-- delegation. `PoolLedger_ApplyBatch` submitted by the batcher directly lacks labs-ops's
+-- authority; `Batch_Apply` by anyone but the batcher lacks the controller's authority,
+-- even for a party that can read labs-ops's contracts; and a first-loss holder cannot
+-- burn its own shares outside a batch (the burn needs labs-ops too).
+t_lend_17_onlyTheTrancheCanMoveFirstLossMoney : Script ()
+t_lend_17_onlyTheTrancheCanMoveFirstLossMoney = script do
+  w <- S.setupWorld Parity S.defaultParams
+  let pid = S.defaultPoolId
+  _ <- S.single w w.junior1 (OpFirstLossDeposit 2000.0)
+  args <- S.batchArgsIn w pid Strict []
+  (ledgerCid, _) <- S.ledgerOf w pid
+  S.expectAuthorizationFailure "PoolLedger_ApplyBatch by the batcher"
+    (trySubmit (actAs w.batcher <> readAs w.ops) (exerciseCmd ledgerCid PoolLedger_ApplyBatch with args))
+  (delegationCid, _) <- S.delegationOf w pid
+  forA_ [w.junior1, w.curator, w.treasury] \p ->
+    S.expectAuthorizationFailure ("Batch_Apply by " <> S.shortName p)
+      (trySubmit (actAs p <> readAs w.ops) (exerciseCmd delegationCid Batch_Apply with ledgerCid; args))
+  hs <- S.holdingsIn w pid w.junior1 FirstLoss
+  forA_ hs \(h, _) ->
+    S.expectAuthorizationFailure "first-loss burn by its holder"
+      (trySubmit w.junior1 (exerciseCmd h TrancheHolding_Burn))
+  -- the delegation itself works
+  _ <- S.expectOk "Batch_Apply by the batcher" (S.tryBatchArgs w pid args)
+  S.checkReserve w
+
+-- | Extra (integration stage; completes the choice coverage of `TrancheHolding`): a
+-- tranche holding is a token its owner controls inside the allow-list. senior1 splits its
+-- senior holding 40 / 60 (a zero part and the whole holding are refused), merges the parts
+-- back, splits again and transfers the 40% part to senior2 (credentialed, not frozen), who
+-- accepts with its own credential. Shares are conserved at every step.
+t_lend_x1_holdingSplitMergeAndTransfer : Script ()
+t_lend_x1_holdingSplitMergeAndTransfer = script do
+  w <- S.setupWorld Parity S.defaultParams
+  let pid = S.defaultPoolId
+  _ <- S.single w w.senior1 (OpSeniorDeposit 1000.0)
+  [(h, h0)] <- S.holdingsIn w pid w.senior1 Senior
+  let total = h0.shares
+      part = total * 0.4
+  _ <- S.expectLabsError "ZeroAmount" (trySubmit w.senior1 (exerciseCmd h Holding_Split with part = 0.0))
+  _ <- S.expectLabsError "InsufficientShares" (trySubmit w.senior1 (exerciseCmd h Holding_Split with part = total))
+  (a, b) <- submit w.senior1 do exerciseCmd h Holding_Split with part
+  Some ha <- queryContractId w.senior1 a
+  Some hb <- queryContractId w.senior1 b
+  S.assertEqual "split 40 / 60" (part, total - part) (ha.shares, hb.shares)
+  merged <- submit w.senior1 do exerciseCmd a Holding_Merge with others = [b]
+  Some hm <- queryContractId w.senior1 merged
+  S.assertEqual "merged back" total hm.shares
+  (p, _) <- submit w.senior1 do exerciseCmd merged Holding_Split with part
+  offer <- submit w.senior1 do exerciseCmd p Holding_OfferTransfer with newOwner = w.senior2
+  cred2 <- S.credentialCidOf w w.senior2
+  (fcid, fd) <- S.freezeDisclosure w
+  _ <- submit (actAs w.senior2 <> disclose fd) do
+    exerciseCmd offer HoldingOffer_Accept with credentialCid = cred2; freezeCid = fcid
+  S.assertEqual "senior2 holds the part" part =<< S.sharesIn w pid w.senior2 Senior
+  S.assertEqual "senior1 keeps the rest" (total - part) =<< S.sharesIn w pid w.senior1 Senior

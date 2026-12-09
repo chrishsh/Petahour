@@ -1,0 +1,12 @@
+# CIP-56-shaped token-standard shim. Interfaces live ONLY in this package, so that the
+# packages that implement them (mockcash, labs) stay upgradeable.
+sdk-version: 3.7.5
+name: petahour-labs-iface
+version: 0.1.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+build-options:
+  - --ghc-option=-Wunused-binds
+  - --ghc-option=-Wunused-matches

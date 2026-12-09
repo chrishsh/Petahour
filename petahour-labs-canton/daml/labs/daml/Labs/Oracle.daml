@@ -1,0 +1,151 @@
+-- | The Labs price adapter over the Petahour TCPI feed (BUILD_SPEC b.7). Port of the
+-- Solidity `TCPIPriceAdapter`.
+--
+-- What it does: Labs lends against GPU-hours at a haircut of the TCPI index (84% by
+-- default), and refuses to price at all when anything is off ("fail closed"):
+--   * the feed is not the one Labs configured (publisher, index, universe) or is signed by
+--     another federation keyset than the pinned `expectedKeysetHash` -> labs/KeysetMismatch
+--     (a key rotation of the federation therefore needs a 2-of-3 `SetOracleConfig` vote);
+--   * there is no print yet, or the answer is not positive -> labs/BadPrice;
+--   * the print is older than `maxStaleness` (2 days) -> labs/StalePrice.
+--
+-- Canton/Daml concepts:
+--   * Labs never signs Petahour contracts. It READS the feed, either as an observer (PoC
+--     reader list) or through EXPLICIT DISCLOSURE: the publisher hands out the feed's
+--     created-event blob and the submitter attaches it to its command, which lets a party
+--     that is not a stakeholder use the contract inside its transaction (T-ORA-x2).
+--   * Staleness is checked twice. `quotePure` checks the age against the explicit batch
+--     time (whole seconds, exactly like Solidity's `block.timestamp - updatedAt`).
+--     `fetchQuote` additionally asserts the ledger-time predicate
+--     `isLedgerTimeLE (asOf + maxStaleness)`, so a submitter cannot pass an old batch time
+--     to make a stale price look fresh.
+--   * No `getTime`: the transaction only records time *bounds*, which keeps long
+--     prepare-then-submit gaps (external signing, batching) valid.
+module Labs.Oracle
+  ( OracleConfig(..)
+  , Quote(..)
+  , defaultHaircutBps
+  , maxStalenessSeconds
+  , quotePure
+  , fetchQuote
+  , collateralValueAtoms
+  ) where
+
+import DA.Time (RelTime, addRelTime, convertRelTimeToMicroseconds)
+
+import Petahour.Crypto (Keyset, keysetHash)
+import Petahour.Oracle (TcpiFeed(..), TcpiLatest(..))
+import Labs.Errors
+import Labs.Math (Atom, mulDivReducedFloor)
+import Labs.Time (isFresh, microsOf, secondsBetween)
+import Labs.Units (answerToAtoms)
+
+-- | 84% of the index (Solidity `haircutBps = 8400`).
+defaultHaircutBps : Int
+defaultHaircutBps = 8400
+
+-- | Which feed Labs trusts and how it turns a print into a lending price.
+-- Signed by ops only: changed only through an `OpsRules` vote (`SetOracleConfig`).
+template OracleConfig
+  with
+    ops : Party
+    indexId : Text
+    feedPublisher : Party
+    universeId : Text
+    expectedKeysetHash : Text
+    haircutBps : Int          -- ^ 8400
+    maxStaleness : RelTime    -- ^ days 2
+  where
+    signatory ops
+    ensure haircutBps > 0 && haircutBps <= 10000 && convertRelTimeToMicroseconds maxStaleness > 0
+
+-- | A usable price. `price36` is on Morpho's scale: loan atoms (1e-6 USD) x 1e36 per
+-- collateral atom (1e-18 GPU-hour), i.e. answerAtoms x haircutBps x 10^12.
+data Quote = Quote with
+    answer : Numeric 8
+    asOf : Time
+    roundId : Int
+    emergency : Bool
+    pricePerHour : Decimal    -- ^ answer x haircutBps / 10000 (3.68 -> 3.0912)
+    price36 : Atom            -- ^ == Solidity `price()` (3.68 -> 3.0912e24)
+  deriving (Eq, Show)
+
+-- | `maxStaleness` in whole seconds (172,800 for 2 days).
+maxStalenessSeconds : OracleConfig -> Int
+maxStalenessSeconds cfg = convertRelTimeToMicroseconds cfg.maxStaleness / 1000000
+
+-- | The pure quote (BUILD_SPEC b.7), checks in this order:
+--   1. keysetHash keyset /= expectedKeysetHash              -> labs/KeysetMismatch
+--   2. no print, or answer <= 0                             -> labs/BadPrice
+--   3. age = now - asOf (seconds) > maxStaleness seconds    -> labs/StalePrice (meta age)
+-- Boundary: age exactly 172,800 s is fresh; 172,801 s is stale.
+-- A print newer than `now` (possible when the batch time trails ledger time by a few
+-- seconds) has age 0 here: it is not stale.
+-- `emergency` is not part of the feed's `latest` pointer; it is False here and filled in
+-- from the round contract by `fetchQuote`.
+quotePure : OracleConfig -> Keyset -> Optional TcpiLatest -> Time -> Either Rejection Quote
+quotePure cfg keyset latest now
+  | keysetHash keyset /= cfg.expectedKeysetHash =
+      reject "KeysetMismatch" [("expected", cfg.expectedKeysetHash), ("got", keysetHash keyset)]
+  | otherwise = case latest of
+      None -> reject "BadPrice" [("reason", "noPrint")]
+      Some l
+        | l.answer <= 0.0 -> reject "BadPrice" [("answer", show l.answer)]
+        | otherwise ->
+            let age = if microsOf l.asOf > microsOf now then 0 else secondsBetween l.asOf now
+            in if age > maxStalenessSeconds cfg
+                 then reject "StalePrice" [("age", show age), ("maxStaleness", show (maxStalenessSeconds cfg))]
+                 else Right (mkQuote cfg l False)
+
+-- | Build the quote from a print (exact arithmetic on atoms).
+mkQuote : OracleConfig -> TcpiLatest -> Bool -> Quote
+mkQuote cfg l emergency =
+  let answerAtoms = answerToAtoms l.answer                       -- 3.68 -> 368,000,000
+      bps = intToNumeric cfg.haircutBps : Atom
+      price36 = answerAtoms * bps * 1000000000000.0              -- x 10^12
+      -- answer x bps / 10000 as a Decimal. Exact whenever the result has <= 10 decimals
+      -- (always for the 8400 bps default: 8 + 2 dp); otherwise rounded half-even at 10 dp.
+      pricePerHour = intToDecimal (truncate (answerAtoms * bps)) / 1000000000000.0
+  in Quote with
+       answer = l.answer
+       asOf = l.asOf
+       roundId = l.roundId
+       emergency
+       pricePerHour
+       price36
+
+-- | Read the configured feed inside a transaction and quote it at the explicit time `now`.
+--   * The feed must be the configured one (publisher, index, universe), else
+--     labs/KeysetMismatch: Labs never prices off a feed it did not pin.
+--   * The pure checks run (keyset, price, age at `now`).
+--   * Fail closed on LEDGER time too: unless ledger time <= asOf + maxStaleness,
+--     labs/StalePrice.
+--   * The round contract is fetched for the signed `emergency` flag (Hardened H2 uses it).
+-- Returns `Left` instead of aborting, so a Lenient batch can soft-reject one item.
+fetchQuote : ContractId TcpiFeed -> OracleConfig -> Time -> Update (Either Rejection Quote)
+fetchQuote feedCid cfg now = do
+  feed <- fetch feedCid
+  if feed.publisher /= cfg.feedPublisher || feed.indexId /= cfg.indexId || feed.universeId /= cfg.universeId
+    then pure (reject "KeysetMismatch"
+                [("reason", "feedNotConfigured"), ("indexId", feed.indexId), ("expectedIndexId", cfg.indexId)])
+    else case quotePure cfg feed.keyset feed.latest now of
+      Left r -> pure (Left r)
+      Right q -> do
+        fresh <- isFresh q.asOf cfg.maxStaleness
+        if not fresh
+          then pure (reject "StalePrice"
+                      [ ("clock", "ledger")
+                      , ("staleAfter", show (microsOf (addRelTime q.asOf cfg.maxStaleness))) ])
+          else case feed.latest of
+            None -> pure (reject "BadPrice" [("reason", "noPrint")])
+            Some l -> do
+              rnd <- fetch l.roundCid
+              if rnd.roundId /= l.roundId || rnd.asOf /= l.asOf || rnd.answer /= l.answer
+                then pure (reject "BadPrice" [("reason", "roundPointerMismatch")])
+                else pure (Right q with emergency = rnd.emergency)
+
+-- | Loan atoms that `hourAtoms` of collateral are worth at a quote:
+-- floor(hourAtoms x price36 / 10^36). 1e18 hour atoms at 3.68 -> 3,091,200 (T-ORA-07).
+collateralValueAtoms : Quote -> Atom -> Atom
+collateralValueAtoms q hourAtoms =
+  mulDivReducedFloor hourAtoms q.price36 1000000000000000000000000000000000000.0

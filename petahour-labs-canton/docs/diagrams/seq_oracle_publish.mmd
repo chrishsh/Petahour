@@ -1,0 +1,41 @@
+%% Petahour Labs on Canton - TCPI publication and adapter read (embedded in docs/04_sequences.md).
+%% Source: BUILD_SPEC b.2 (canonical message, TcpiFeed_Publish checks 1 to 7), b.7 (OracleConfig, fetchQuote), d.5 (TcpiEngine, Federation).
+sequenceDiagram
+  autonumber
+  participant TR as Petahour exchange (settled trades)
+  participant SD as Silicon Data band (HTTP, X-API-Key)
+  participant ENG as TcpiEngine (Petahour core, off-ledger)
+  participant S0 as fed_petahour (signer 0)
+  participant S1 as fed_nchc (signer 1)
+  participant S2 as fed_odm (signer 2)
+  participant PUB as petahour-oracle (Petahour core node)
+  participant FEED as TcpiFeed (sig petahour-oracle, obs readers)
+  participant RND as TcpiRound (sig petahour-oracle)
+  participant CFG as OracleConfig (sig labs-ops)
+  participant LED as PoolLedger batch (adapter read)
+
+  TR->>ENG: trades of day d (trade_id, gpu_hours, price)
+  ENG->>ENG: winsorize to 10% either side of the volume-weighted median, VWAP rounded half-even to 8 dp
+  ENG->>ENG: sunset rule: under 500 GPU-h of trailing 30-day volume carries the previous answer forward
+  ENG->>SD: sanity check against the reference band (the band is not the index)
+  ENG->>ENG: local 25% limit (same rule as labs/DeviationTooLarge), inputsHash over the trades, methodologyHash = keccak256 of TCPI-v0.2-PoC
+  ENG->>ENG: canonical text PETAHOUR-TCPI-V1, universe, index, day, asOf micros, answer, vol, meth, inputs, emergency, keysetHash
+  par any 2 of 3 sign
+    ENG->>S0: sign(message)
+    S0-->>ENG: DER ECDSA secp256k1 over SHA-256 of the UTF-8 bytes, low-S
+  and
+    ENG->>S2: sign(message)
+    S2-->>ENG: DER ECDSA signature
+  end
+  Note over S1: the third signer may be offline. Any 2 of 3 reach the threshold
+  ENG->>PUB: publish request with sigs [(0, sig0), (2, sig2)], indexes strictly ascending
+  PUB->>FEED: TcpiFeed_Publish(day, asOf, answer, volumeGpuHours, methodologyHash, inputsHash, emergency, sigs)
+  Note over FEED: checks in order:<br/>1 answer <= 0 gives labs/NonPositive<br/>2 day <= latest.day gives labs/DayNotIncreasing<br/>3 asOf <= latest.asOf gives labs/AsOfNotIncreasing<br/>4 not isLedgerTimeGE asOf gives labs/FutureAsOf<br/>5 isLedgerTimeGE (asOf + 1 h) gives labs/StaleSubmission<br/>6 not emergency and bps > 2500 gives labs/DeviationTooLarge(bps)<br/>7 not quorumOk(msgHex, sigs, keyset) gives labs/QuorumNotMet
+  FEED->>RND: create TcpiRound(roundId = previous + 1), its ensure clause re-verifies quorumOk
+  FEED->>FEED: successor TcpiFeed with latest = TcpiLatest(roundCid, roundId, day, asOf, answer)
+  Note over FEED,CFG: labs-ops is a feed reader, so P-L, P-T and P-A receive it. Labs never signs a Petahour contract
+  LED->>FEED: fetch TcpiFeed (read-mostly data is fetched, never rewritten by Labs)
+  LED->>CFG: fetch OracleConfig (haircutBps 8400, maxStaleness 2 days, expectedKeysetHash)
+  LED->>LED: quotePure: keysetHash(keyset) == expectedKeysetHash else labs/KeysetMismatch, answer > 0 else labs/BadPrice, age at most 172800 s else labs/StalePrice(age)
+  LED->>LED: isLedgerTimeLE (asOf + maxStaleness) else labs/StalePrice, fail-closed against ledger time
+  Note over LED: Quote: pricePerHour = answer x 8400 / 10000 (3.68 gives 3.0912)<br/>price36 = answerAtoms x 8400 x 1e12 = 3.0912e24<br/>1e18 hour atoms x price36 / 1e36 = 3,091,200 loan atoms per GPU-hour<br/>age 172,800 s is fresh, 172,801 s is labs/StalePrice

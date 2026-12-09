@@ -1,0 +1,291 @@
+-- | T-CASH (BUILD_SPEC c.2): the MockUsdcx cash leg (`MockCash.Usdcx`) through the
+-- CIP-56-shaped interfaces of `petahour-labs-iface`.
+--
+-- Canton / Daml concepts exercised here:
+--   * UTXO cash: a `UsdcxHolding` is an immutable contract signed by the registry admin and
+--     the owner. Paying archives the inputs and creates new holdings (receiver + change).
+--   * Transfer preapproval: the receiver signs a standing `UsdcxPreapproval` once; a payment
+--     is then ONE transaction submitted by the sender alone (CIP-56 "1-step" shape). The
+--     receiver's new holding is created inside the preapproval's choice, whose signatories
+--     (admin, receiver) supply the authority the receiver's signature would otherwise need.
+--   * Allocation (CIP-56 / CIP-112 settlement leg): the sender locks exactly the leg amount
+--     to an executor until `settleBefore`. Before that time only the executor (with sender
+--     and receiver) can settle or cancel; afterwards the sender may withdraw alone.
+--   * Locks: a lock is data on the holding (`Lock.holders`); spending a locked holding
+--     needs the owner AND a lock holder as controllers (`UsdcxRules_SpendLocked`).
+--   * Multi-party submissions (`actAs [a, b]`) model a transaction that carries the
+--     authority of several parties; in Labs this authority is normally inherited from a
+--     contract those parties signed (an intent, a standing bid).
+--
+-- T-CASH-03 ("rejected intent") is exercised here at the cash level: the Labs batch that
+-- rejects an intent calls `Allocation_Cancel` (executor, sender and receiver authority);
+-- the intent plumbing itself is tested by the pool stage (T-BATCH-13).
+--
+-- T-RES (reserve) without the pool: `t_res_x1` shows that `ReserveAttestation.matches` is
+-- a derived fact the attestor cannot misstate; `t_trs_x1` pins the treasury fee bounds.
+-- T-RES-01 proper (`checkReserve` after every batch, pools + treasury) needs the pool and
+-- lands with the pool stage.
+module Test.Cash where
+
+import Daml.Script
+import DA.Time (addRelTime, days, hours)
+
+import Labs.Iface.Types
+import Labs.Iface.Holding (Holding)
+import Labs.Iface.Allocation
+import MockCash.Usdcx
+import Labs.Reserve
+import Labs.Treasury
+import Test.Setup
+
+-- ---------------------------------------------------------------------------------------
+-- Local helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | The single unlocked holding of `p` (the faucet creates exactly one).
+onlyHolding : World -> Party -> Script (ContractId UsdcxHolding)
+onlyHolding w p = do
+  hs <- unlockedOf w p
+  case hs of
+    [(cid, _)] -> pure cid
+    _ -> abort ("expected one unlocked holding of " <> shortName p <> ", found " <> show (length hs))
+
+-- | A one-leg allocation specification: `sender` pays `amount` to `receiver`, executed by
+-- `executor` before `settleBefore`.
+legSpec : World -> Party -> Party -> Party -> Decimal -> Time -> Time -> AllocationSpecification
+legSpec w sender receiver executor amount now settleBefore = AllocationSpecification with
+  settlement = SettlementInfo with
+    executor
+    settlementRef = "intent-test-1"
+    requestedAt = now
+    allocateBefore = settleBefore
+    settleBefore
+    meta = emptyMetadata
+  transferLegId = "leg-0"
+  transferLeg = TransferLeg with
+    sender
+    receiver
+    amount
+    instrumentId = w.usdcx
+    meta = emptyMetadata
+
+-- | Allocate `amount` of `sender`'s cash for a leg to ops (executor ops), open for `secs`.
+allocateToOps : World -> Party -> Decimal -> Int -> Script (ContractId UsdcxAllocation, AllocationSpecification)
+allocateToOps w sender amount secs = do
+  now <- getTime
+  input <- onlyHolding w sender
+  let spec = legSpec w sender w.ops w.ops amount now (plusSeconds now secs)
+  cid <- submit sender do
+    exerciseCmd w.usdcxRulesCid UsdcxRules_Allocate with sender; inputs = [input]; spec
+  pure (cid, spec)
+
+-- | The allocation as the CIP-56 `Allocation` interface.
+asAllocation : ContractId UsdcxAllocation -> ContractId Allocation
+asAllocation = toInterfaceContractId @Allocation
+
+-- ---------------------------------------------------------------------------------------
+-- Tests
+-- ---------------------------------------------------------------------------------------
+
+-- | T-CASH-01: a preapproved transfer creates the receiver's holding and the sender's
+-- change in one transaction submitted by the sender alone.
+t_cash_01_preapprovedTransfer : Script ()
+t_cash_01_preapprovedTransfer = script do
+  w <- setupBase ""
+  input <- onlyHolding w w.senior1
+  -- A user-to-user payment: senior1 is not an observer of senior2's preapproval (its
+  -- observers are the `providers`, here ops), so without help the submission fails with
+  -- "contract not visible". Canton's answer is EXPLICIT DISCLOSURE: the receiver (or the
+  -- registry API) hands the sender the preapproval's created-event blob, and the sender
+  -- attaches it to the command. Nothing about the preapproval becomes visible beyond that
+  -- one transaction.
+  r0 <- trySubmit w.senior1 (transferCmd w w.senior1 w.senior2 1234.5 [input])
+  case r0 of
+    Left _ -> pure ()
+    Right _ -> abort "a transfer without the preapproval disclosed should not succeed"
+  res <- transferDisclosed w w.senior1 w.senior2 1234.5 [input]
+  -- The interface view (CIP-56 HoldingView) of the receiver's new holding.
+  rv <- queryInterfaceContractId @Holding w.senior2 res.receiverHoldingCid
+  case rv of
+    None -> abort "receiver holding not visible to the receiver"
+    Some v -> do
+      assertEqual "receiver holding owner" w.senior2 v.owner
+      assertEqual "receiver holding amount" 1234.5 v.amount
+      assertEqual "receiver holding instrument" w.usdcx v.instrumentId
+      assertEqual "receiver holding unlocked" None v.lock
+  assertEqual "one change holding" 1 (length res.senderChangeCids)
+  cashOf w w.senior1 >>= assertEqual "sender balance" 48765.5
+  cashOf w w.senior2 >>= assertEqual "receiver balance" 51234.5
+  -- exact amount: no change holding
+  junior <- onlyHolding w w.junior1
+  res2 <- transferDisclosed w w.junior1 w.ops 10000.0 [junior]
+  assertEqual "no change on an exact transfer" [] res2.senderChangeCids
+  cashOf w w.junior1 >>= assertEqual "junior1 emptied" 0.0
+  cashOf w w.ops >>= assertEqual "ops received" 10000.0
+  -- amount checks (shared labs/* ids)
+  hs <- map fst <$> unlockedOf w w.senior2   -- 50,000 (faucet) and 1,234.5 (received)
+  assertEqual "senior2 holds two holdings" 2 (length hs)
+  _ <- expectLabsError "ZeroAmount" (trySubmit w.senior2 (transferCmd w w.senior2 w.senior1 0.0 hs))
+  _ <- expectLabsError "OffGrid" (trySubmit w.senior2 (transferCmd w w.senior2 w.senior1 1.0000001 hs))
+  pure ()
+
+-- | T-CASH-02: the sender cannot withdraw an allocation before `settleBefore`
+-- (AllocationLocked); from `settleBefore` on, the withdraw unlocks the funds.
+t_cash_02_allocationWithdrawAfterDeadline : Script ()
+t_cash_02_allocationWithdrawAfterDeadline = script do
+  w <- setupBase ""
+  (alloc, _) <- allocateToOps w w.borrower1 1000.0 3600
+  lockedCashOf w w.borrower1 >>= assertEqual "locked for the leg" 1000.0
+  cashOf w w.borrower1 >>= assertEqual "change unlocked" 4000.0
+  -- the locked holding cannot be reorganised either while the lock is live
+  locked <- filter (\(_, h) -> h.lock /= None) <$> holdingsOf w w.borrower1
+  case locked of
+    [(lcid, h)] -> do
+      assertEqual "lock holder is the executor" (Some [w.ops]) ((.holders) <$> h.lock)
+      _ <- expectLabsError "AllocationLocked" (trySubmit w.borrower1 (exerciseCmd lcid UsdcxHolding_Split with splitAmount = 1.0))
+      pure ()
+    _ -> abort "expected one locked holding"
+  -- withdraw too early
+  advance 3599
+  _ <- expectLabsError "AllocationLocked"
+    (trySubmit w.borrower1 (exerciseCmd (asAllocation alloc) Allocation_Withdraw with extraArgs = emptyMetadata))
+  -- at settleBefore the window is closed (isLedgerTimeGE settleBefore)
+  advance 1
+  submit w.borrower1 (exerciseCmd (asAllocation alloc) Allocation_Withdraw with extraArgs = emptyMetadata)
+  lockedCashOf w w.borrower1 >>= assertEqual "nothing locked" 0.0
+  cashOf w w.borrower1 >>= assertEqual "all funds back" 5000.0
+
+-- | T-CASH-03: a rejected intent cancels its allocation and the funds are unlocked to the
+-- sender at once (no need to wait for settleBefore). The settle path is shown for contrast.
+t_cash_03_rejectedIntentUnlocks : Script ()
+t_cash_03_rejectedIntentUnlocks = script do
+  w <- setupBase ""
+  (alloc, spec) <- allocateToOps w w.borrower2 700.0 (2 * 86400)
+  let parties = [spec.settlement.executor, spec.transferLeg.sender, spec.transferLeg.receiver]
+  -- the sender alone cannot cancel (needs executor and receiver too)
+  r <- trySubmit w.borrower2 (exerciseCmd (asAllocation alloc) Allocation_Cancel with extraArgs = emptyMetadata)
+  case r of
+    Left _ -> pure ()
+    Right _ -> abort "sender alone cancelled an allocation"
+  submit (actAs parties) (exerciseCmd (asAllocation alloc) Allocation_Cancel with extraArgs = emptyMetadata)
+  lockedCashOf w w.borrower2 >>= assertEqual "nothing locked after cancel" 0.0
+  cashOf w w.borrower2 >>= assertEqual "funds unlocked to sender" 5000.0
+  -- settle path: a second allocation executed by executor + sender + receiver
+  (alloc2, _) <- allocateToOps w w.anyone 250.0 3600
+  res <- submit (actAs [w.ops, w.anyone]) (exerciseCmd (asAllocation alloc2) Allocation_ExecuteTransfer with extraArgs = emptyMetadata)
+  assertEqual "one receiver holding" 1 (length res.receiverHoldingCids)
+  cashOf w w.ops >>= assertEqual "ops received the leg" 250.0
+  cashOf w w.anyone >>= assertEqual "anyone keeps the change" 750.0
+
+-- | T-CASH-04: spending a locked holding needs the right lock holder; the wrong one gets
+-- CashInputMismatch. The right one can pay part and keeps the rest locked.
+t_cash_04_spendLockedNeedsLockHolder : Script ()
+t_cash_04_spendLockedNeedsLockHolder = script do
+  w <- setupBase ""
+  now <- getTime
+  input <- onlyHolding w w.liquidator1
+  lockedCid <- submit w.liquidator1 do
+    exerciseCmd w.usdcxRulesCid UsdcxRules_LockForBid with
+      owner = w.liquidator1
+      inputs = [input]
+      amount = 10000.0
+      lockHolder = w.ops
+      expiresAt = addRelTime now (days 1)
+  cashOf w w.liquidator1 >>= assertEqual "change" 40000.0
+  let spend holder amt = exerciseCmd w.usdcxRulesCid UsdcxRules_SpendLocked with
+        owner = w.liquidator1
+        lockHolder = holder
+        lockedCid
+        amount = amt
+        receiver = w.borrower1
+        preapprovalCid = preapprovalOf w w.borrower1
+  fs <- expectLabsError "CashInputMismatch" (trySubmit (actAs [w.liquidator1, w.desk]) (spend w.desk 2500.0))
+  assertMeta fs [("lockHolder", partyToText w.desk)]
+  _ <- expectLabsError "InsufficientCash" (trySubmit (actAs [w.liquidator1, w.ops]) (spend w.ops 10000.000001))
+  (_, rest) <- submit (actAs [w.liquidator1, w.ops]) (spend w.ops 2500.0)
+  cashOf w w.borrower1 >>= assertEqual "receiver paid" 7500.0
+  lockedCashOf w w.liquidator1 >>= assertEqual "rest still locked" 7500.0
+  assertTrue "a remaining locked holding" (rest /= None)
+
+-- | T-CASH-05: a transfer whose inputs do not cover the amount -> InsufficientCash; an input
+-- that is not the sender's (even if the sender can see it) or is locked -> CashInputMismatch.
+t_cash_05_insufficientAndForeignInputs : Script ()
+t_cash_05_insufficientAndForeignInputs = script do
+  w <- setupBase ""
+  mine <- onlyHolding w w.junior1
+  fs <- expectLabsError "InsufficientCash" (trySubmit w.junior1 (transferCmd w w.junior1 w.senior1 20000.0 [mine]))
+  assertMeta fs [("needed", "20000.0"), ("available", "10000.0")]
+  -- foreign input: senior1's holding, made visible to junior1's submission with readAs
+  theirs <- onlyHolding w w.senior1
+  _ <- expectLabsError "CashInputMismatch"
+    (trySubmit (actAs w.junior1 <> readAs w.senior1) (transferCmd w w.junior1 w.senior2 100.0 [mine, theirs]))
+  -- locked input: junior1 locks 1,000 for a bid, then tries to pay with the locked holding
+  now <- getTime
+  lockedCid <- submit w.junior1 do
+    exerciseCmd w.usdcxRulesCid UsdcxRules_LockForBid with
+      owner = w.junior1
+      inputs = [mine]
+      amount = 1000.0
+      lockHolder = w.ops
+      expiresAt = addRelTime now (hours 1)
+  _ <- expectLabsError "CashInputMismatch" (trySubmit w.junior1 (transferCmd w w.junior1 w.senior2 100.0 [lockedCid]))
+  -- no inputs at all
+  _ <- expectLabsError "CashInputMismatch" (trySubmit w.junior1 (transferCmd w w.junior1 w.senior2 100.0 []))
+  -- balances unchanged by the failed attempts
+  cashOf w w.senior1 >>= assertEqual "senior1 untouched" 50000.0
+  cashOf w w.junior1 >>= assertEqual "junior1 change after the lock" 9000.0
+
+-- ---------------------------------------------------------------------------------------
+-- Reserve (b.11) and treasury fee bounds (b.10), the parts that need no pool
+-- ---------------------------------------------------------------------------------------
+
+-- | T-RES extra: the daily reserve attestation. When the claimed total equals the USDCx
+-- that labs-ops really holds, `matches` is True. Cash that nobody claims makes it False.
+-- The template's `ensure` re-derives the flag, so the attestor cannot publish
+-- `matches = True` next to unequal totals (a precondition failure, not a lie on-ledger).
+t_res_x1_reserveAttestationFlagCannotLie : Script ()
+t_res_x1_reserveAttestationFlagCannotLie = script do
+  w <- setupLabs ""
+  held <- cashOf w w.ops
+  a1 <- attestReserve w held ["treasury"]
+  Some r1 <- queryContractId w.ops a1
+  assertTrue "claimed == held -> matches" r1.matches
+  -- 25 USDCx reach labs-ops that no pool or treasury account claims
+  _ <- mintTo w w.ops 25.0
+  a2 <- attestReserve w held ["treasury"]
+  Some r2 <- queryContractId w.ops a2
+  assertEqual "holdings include the new cash" (held + 25.0) r2.holdingsTotal
+  assertTrue "unclaimed cash -> no match" (not r2.matches)
+  now <- getTime
+  let forged = ReserveAttestation with
+        attestor = w.usdcxAdmin
+        ops = w.ops
+        asOf = now
+        holdingsTotal = held + 25.0
+        claimedTotal = held
+        snapshotRefs = ["treasury"]
+        matches = True
+  expectPreconditionFailure "forged matches flag" (trySubmit w.usdcxAdmin (createCmd forged))
+  expectPreconditionFailure "negative total"
+    (trySubmit w.usdcxAdmin (createCmd forged with holdingsTotal = -1.0; claimedTotal = -1.0))
+
+-- | Treasury extra: fee parameters a pool may be created with (enforced by the pool's
+-- `ensure` in the pool stage). Bounds: origination <= 5 %, curator <= 50 %,
+-- 0 < senior yield <= 100 %, licence <= 1 %. Errors are soft `Rejection`s, so a Lenient
+-- batch could refuse one item without aborting the rest.
+t_trs_x1_feeParameterBounds : Script ()
+t_trs_x1_feeParameterBounds = script do
+  let ok what r = case r of
+        Right () -> pure ()
+        Left rej -> abort (what <> ": " <> show rej)
+      bad what name r = case r of
+        Left rej -> assertEqual what ("labs/" <> name) rej.errorId
+        Right () -> abort (what <> ": expected labs/" <> name)
+  ok "defaults (1 %, 10 %, 8 %, 0.5 %)" (validateFeeParams 100 1000 800 50)
+  ok "all at their caps" (validateFeeParams maxOriginationFeeBps maxCuratorFeeBps bpsDenominator maxLicenceBps)
+  bad "origination above 5 %" "InvalidFee" (validateFeeParams 501 1000 800 50)
+  bad "negative curator fee" "InvalidFee" (validateFeeParams 100 (-1) 800 50)
+  bad "curator above 50 %" "InvalidFee" (validateFeeParams 100 5001 800 50)
+  bad "zero senior yield" "InvalidYield" (validateFeeParams 100 1000 0 50)
+  bad "senior yield above 100 %" "InvalidYield" (validateFeeParams 100 1000 10001 50)
+  bad "licence above 1 %" "InvalidLicence" (validateFeeParams 100 1000 800 101)

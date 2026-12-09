@@ -1,0 +1,350 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="app.diagrams.net" agent="petahour-labs-canton docs (generated)" version="24.7.17" type="device">
+  <diagram id="deployment_prod-p1" name="Production topology (ADR-001 section 7)">
+    <mxGraphModel dx="1600" dy="1000" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="2000" pageHeight="1240" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="t1" value="&lt;b&gt;Petahour Labs on Canton - production deployment (ADR-001 &quot;Citadel-GS&quot;, section 7).&lt;/b&gt; Phases 1 to 3 run every Labs value contract on the Global Synchronizer next to USDCx. labs-shadow is rehearsal only; labs-sync is gated by G3." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="20" y="10" width="1960" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="g2" value="Global Synchronizer (MainNet) - Phases 1 to 3: all Labs value contracts and USDCx DvP" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="20" y="60" width="1000" height="340" as="geometry" />
+        </mxCell>
+        <mxCell id="v3" value="seq 1&lt;br&gt;DA" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="40" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v4" value="seq 2&lt;br&gt;DA" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="115" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v5" value="seq 3&lt;br&gt;Cumberland" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="190" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v6" value="seq 4&lt;br&gt;Cumberland" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="265" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v7" value="seq 5&lt;br&gt;SV op 3" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="340" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v8" value="seq 6&lt;br&gt;SV op 4" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="415" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v9" value="seq 7&lt;br&gt;SV op 5" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="490" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v10" value="seq 8&lt;br&gt;SV op 6" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="565" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v11" value="seq 9&lt;br&gt;SV op 7" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="640" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v12" value="seq 10&lt;br&gt;SV op 8" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="715" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v13" value="seq 11&lt;br&gt;SV op 9" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="790" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v14" value="seq 12&lt;br&gt;SV op 10" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="865" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v15" value="seq 13&lt;br&gt;SV op 11" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="940" y="100" width="70" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="t16" value="CantonBFT ordering since the 2026-10-10 LSU: &lt;b&gt;13 sequencer nodes run by 11 operators&lt;/b&gt; (DA and Cumberland run 2 each). N = 13, f = 4, quorum 9 = floor(2N/3)+1. Faults can correlate by operator (C5)." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="40" y="155" width="960" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="v17" value="SV-run mediator group&lt;br&gt;(confirmation responses free since 2026-03-02)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="40" y="205" width="300" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="v18" value="PV36, Splice 0.10.x, Canton 3.7.x (no 3.8-only features assumed, C7/C10)&lt;br&gt;traffic US$60/MB, free tier 200,000 B per 20 min, caps 20 TPS and 880 kbps per client&lt;br&gt;ledgerTimeRecordTimeTolerance 60 s" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="360" y="205" width="640" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="v19" value="&lt;b&gt;USDCx instrument&lt;/b&gt; (admin decentralized-usdc-interchain-rep::12208115...). Every DvP leg (deposit, repay, liquidation repay, payouts) settles here. Rule R1: a pool's value-bearing contracts (ledger, positions, holdings, pledged receipts, cash) never span two synchronizers." style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="40" y="280" width="960" height="105" as="geometry" />
+        </mxCell>
+        <mxCell id="g20" value="labs-shadow (Phase 1 onward) - no production value" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#f5f5f5;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1040" y="60" width="440" height="340" as="geometry" />
+        </mxCell>
+        <mxCell id="v21" value="seq&lt;br&gt;Labs" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="1055" y="100" width="95" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v22" value="seq&lt;br&gt;Trustee" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="1160" y="100" width="95" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v23" value="seq&lt;br&gt;Administrator" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="1265" y="100" width="95" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v24" value="seq&lt;br&gt;Independent" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="1370" y="100" width="95" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="t25" value="CantonBFT, Canton 3.8 open-source bundle (Apache-2.0). N = 4, f = 1, quorum 3." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="1055" y="155" width="410" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="v26" value="mediator 1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="1055" y="205" width="125" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="v27" value="mediator 2" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="1195" y="205" width="125" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="v28" value="mediator 3" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="1335" y="205" width="125" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="t29" value="mediator threshold 2" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="1055" y="252" width="410" height="22" as="geometry" />
+        </mxCell>
+        <mxCell id="v30" value="Benchmarks B1 to B6, DR drills and LSU rehearsal&lt;br&gt;(B6 rehearses the PV38 change before 2027-02-06)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1055" y="280" width="410" height="105" as="geometry" />
+        </mxCell>
+        <mxCell id="g31" value="labs-sync (Phase 4) - gated by G3, not before Q3 2027" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#ffffff;strokeColor=#999999;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1500" y="60" width="480" height="340" as="geometry" />
+        </mxCell>
+        <mxCell id="v32" value="seq&lt;br&gt;Labs" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=9;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1512" y="100" width="60" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v33" value="seq&lt;br&gt;Trustee" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=9;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1578" y="100" width="60" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v34" value="seq&lt;br&gt;Admin" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=9;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1644" y="100" width="60" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v35" value="seq&lt;br&gt;Custodian" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=9;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1710" y="100" width="60" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v36" value="seq&lt;br&gt;LP nominee" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=9;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1776" y="100" width="60" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v37" value="seq&lt;br&gt;LP nominee" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=9;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1842" y="100" width="60" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v38" value="seq&lt;br&gt;Auditor nominee" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=9;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1908" y="100" width="60" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="t39" value="N = 7, f = 2, quorum 5. Petahour core runs no node (separation, open decision 4)." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="1512" y="155" width="460" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="v40" value="mediator 1" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;fontSize=10;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1512" y="205" width="85" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="v41" value="mediator 2" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;fontSize=10;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1604" y="205" width="85" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="v42" value="mediator 3" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;fontSize=10;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1696" y="205" width="85" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="v43" value="mediator 4" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;fontSize=10;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1788" y="205" width="85" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="v44" value="mediator 5" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;fontSize=10;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="1880" y="205" width="85" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="t45" value="mediator threshold 3" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="1512" y="252" width="460" height="22" as="geometry" />
+        </mxCell>
+        <mxCell id="v46" value="G3: USDCx admin hosted natively on labs-sync AND one trigger (&amp;gt;5 TPS for 7 days, privacy demand, CIP Phase-2 price, GS SLA breach). CIP-0132 RegisteredSynchronizer with a paymaster; preparation tolerance 1 h, mediatorDeduplicationTimeout 2 h, ledgerTime tolerance 60 s, confirmationResponseTimeout 10 s, 30-day pruning." style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;dashed=1;fontSize=10;" vertex="1" parent="1">
+          <mxGeometry x="1512" y="280" width="456" height="105" as="geometry" />
+        </mxCell>
+        <mxCell id="g47" value="Petahour Labs validators - labs-ops: decentralized namespace (owners Labs, Trustee, Administrator), hosted on all three with confirmation threshold 2, so it can confirm but never submit (C2)" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="20" y="440" width="1000" height="300" as="geometry" />
+        </mxCell>
+        <mxCell id="v48" value="&lt;b&gt;P-L Petahour Labs&lt;/b&gt;&lt;br&gt;labs-ops (Confirmation)&lt;br&gt;labs-batcher (Submission)&lt;br&gt;labs-issuer, labs-curator&lt;br&gt;labs-m-labs, labs-kyc-officer&lt;br&gt;labs-compliance (Confirmation, 2-of-3)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="40" y="490" width="310" height="165" as="geometry" />
+        </mxCell>
+        <mxCell id="v49" value="&lt;b&gt;P-T Independent trustee&lt;/b&gt;&lt;br&gt;labs-ops (Confirmation)&lt;br&gt;labs-m-trustee&lt;br&gt;labs-batcher-standby (delegation inactive)&lt;br&gt;labs-compliance (Confirmation)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="365" y="490" width="310" height="165" as="geometry" />
+        </mxCell>
+        <mxCell id="v50" value="&lt;b&gt;P-A Fund administrator&lt;/b&gt;&lt;br&gt;labs-ops (Confirmation)&lt;br&gt;labs-m-admin&lt;br&gt;labs-compliance (Confirmation)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="690" y="490" width="310" height="165" as="geometry" />
+        </mxCell>
+        <mxCell id="v51" value="KMS: AWS KMS" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=8;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="120" y="668" width="150" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="v52" value="KMS: Securosys HSM&lt;br&gt;(Canton KMS Driver)" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=8;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="445" y="668" width="150" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="v53" value="KMS: GCP KMS" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=8;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="770" y="668" width="150" height="62" as="geometry" />
+        </mxCell>
+        <mxCell id="g54" value="Other validators (each connected to the GS)" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="1">
+          <mxGeometry x="1040" y="440" width="940" height="300" as="geometry" />
+        </mxCell>
+        <mxCell id="v55" value="&lt;b&gt;Petahour core participant&lt;/b&gt; (sister entity)&lt;br&gt;petahour-oracle: TcpiFeed, TcpiRound&lt;br&gt;petahour-registry: passports, attestations&lt;br&gt;petahour-treasury: licence receiver (no Labs role)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1060" y="485" width="290" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="v56" value="&lt;b&gt;USDCx admin participant&lt;/b&gt;&lt;br&gt;usdcx-admin (registry)&lt;br&gt;utility-bridge-v0 0.1.6&lt;br&gt;xReserve mint and burn" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1370" y="485" width="290" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="v57" value="&lt;b&gt;Custodian participant&lt;/b&gt; (warehouse bailee)&lt;br&gt;BailmentRecord (UCC Art. 7 hash)&lt;br&gt;daily ReserveAttestation" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1680" y="485" width="280" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="v58" value="&lt;b&gt;KYC / sanctions provider host&lt;/b&gt;&lt;br&gt;ScreeningResult: caseRef, country, class, flags&lt;br&gt;(no names on ledger)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1060" y="615" width="290" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="v59" value="&lt;b&gt;User participants&lt;/b&gt;: senior and first-loss LPs, borrowers (GPU hosts), liquidators, labs-desk&lt;br&gt;own validator or custodian-hosted; Labs nodes host them at most as Observation&lt;br&gt;they submit intents, allocations and TransferPreapprovals" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1370" y="615" width="590" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="g60" value="Labs off-ledger services" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#e1d5e7;strokeColor=#9673a6;" vertex="1" parent="1">
+          <mxGeometry x="20" y="780" width="1460" height="300" as="geometry" />
+        </mxCell>
+        <mxCell id="v61" value="&lt;b&gt;Labs registry API&lt;/b&gt; (active)&lt;br&gt;explicit disclosures: IntentFactory, PoolConfig, UsdcxRules&lt;br&gt;per-party quotas and rate limits (SC-15)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="40" y="820" width="260" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="v62" value="Registry API standby" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="950" width="260" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="v63" value="&lt;b&gt;Batcher&lt;/b&gt; (labs-batcher on P-L)&lt;br&gt;Batch_Apply back to back, adaptive K 50 to 100, 300 KB cap&lt;br&gt;commandId = sha256(poolId | batchSeq)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="320" y="820" width="260" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="v64" value="Standby batcher (P-T)&lt;br&gt;enabled by a 2-of-3 OpsRules vote" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="320" y="950" width="260" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="v65" value="&lt;b&gt;Liquidation monitor A&lt;/b&gt; (P-L)&lt;br&gt;Monitor_Flag" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="600" y="820" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="v66" value="&lt;b&gt;Liquidation monitor B&lt;/b&gt; (P-T)&lt;br&gt;Monitor_Flag" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="600" y="930" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="v67" value="&lt;b&gt;PQS&lt;/b&gt; on P-L&lt;br&gt;read models, 7-year retention" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="820" y="820" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="v68" value="&lt;b&gt;PQS&lt;/b&gt; on P-T&lt;br&gt;read models, 7-year retention" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="820" y="930" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="v69" value="&lt;b&gt;HSM co-signer policy engine&lt;/b&gt; for labs-treasury (external party)&lt;br&gt;amount and recipient allow-lists, licence-cleared check, velocity limits. Gates only transactions submitted as labs-treasury (C3)." style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1040" y="820" width="420" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="v70" value="HSM key 1" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=8;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="1050" y="940" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="v71" value="HSM key 2" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=8;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="1190" y="940" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="v72" value="HSM key 3" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=8;fontSize=11;fillColor=#ffe6cc;strokeColor=#d79b00;" vertex="1" parent="1">
+          <mxGeometry x="1330" y="940" width="120" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="t73" value="PartyToKeyMapping threshold 2 (2-of-3 keys sign each prepared transaction)" style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="1040" y="1010" width="420" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="t74" value="Namespace root keys are kept offline. Each Labs participant uses a different KMS vendor, so one vendor or cloud failure cannot take two of the three hosts (SC-01)." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;fontStyle=2;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1025" width="980" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="g75" value="External systems" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#f8cecc;strokeColor=#b85450;" vertex="1" parent="1">
+          <mxGeometry x="1500" y="780" width="480" height="300" as="geometry" />
+        </mxCell>
+        <mxCell id="v76" value="&lt;b&gt;Ethereum + Circle xReserve&lt;/b&gt;&lt;br&gt;USDC lock and release; 13 to 15 min finality before a USDCx mint" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1520" y="820" width="440" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="v77" value="&lt;b&gt;NVIDIA NRAS&lt;/b&gt;&lt;br&gt;ES384 EAT tokens" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1520" y="930" width="200" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="v78" value="&lt;b&gt;TCPI federation signers&lt;/b&gt;&lt;br&gt;fed_petahour, fed_nchc, fed_odm (2-of-3)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1740" y="930" width="220" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="t79" value="&lt;b&gt;Legend.&lt;/b&gt; Thick arrow: participant connected to the GS (submits or confirms). Solid thin arrow: API call or data feed. Dashed arrow: rehearsal, failover or standby path. Grey dashed arrow and frame: gated by G3 (Phase 4). Cylinders: key management. Labs value never sits on labs-shadow or labs-sync before G3." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="20" y="1100" width="1960" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="e80" value="submit + confirm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v48" target="g2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e81" value="confirm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v49" target="g2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e82" value="confirm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v50" target="g2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e83" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v55" target="g2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e84" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v56" target="g2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e85" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v57" target="g2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e86" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v58" target="g2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e87" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v59" target="g2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e88" value="rehearsal" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v48" target="g20">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e89" value="only after G3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;dashPattern=8 4;strokeColor=#999999;fontColor=#666666;" edge="1" parent="1" source="v48" target="g31">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e90" value="rehearsal" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v49" target="g20">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e91" value="only after G3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;dashPattern=8 4;strokeColor=#999999;fontColor=#666666;" edge="1" parent="1" source="v49" target="g31">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e92" value="rehearsal" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v50" target="g20">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e93" value="only after G3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;dashPattern=8 4;strokeColor=#999999;fontColor=#666666;" edge="1" parent="1" source="v50" target="g31">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e94" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;endArrow=none;" edge="1" parent="1" source="v48" target="v51">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e95" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;endArrow=none;" edge="1" parent="1" source="v49" target="v52">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e96" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;endArrow=none;" edge="1" parent="1" source="v50" target="v53">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e97" value="Batch_Apply (JSON Ledger API v2)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v63" target="v48">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e98" value="failover" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v64" target="v49">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e99" value="Monitor_Flag" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v65" target="v48">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e100" value="Monitor_Flag" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v66" target="v49">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e101" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v48" target="v67">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e102" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v49" target="v68">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e103" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v67" target="v65">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e104" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v68" target="v66">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e105" value="disclosed contracts" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v61" target="v59">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e106" value="standby" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v62" target="v61">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e107" value="prepare, 2-of-3 sign, execute" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v69" target="v48">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e108" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;endArrow=none;" edge="1" parent="1" source="v70" target="v69">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e109" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;endArrow=none;" edge="1" parent="1" source="v71" target="v69">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e110" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;endArrow=none;" edge="1" parent="1" source="v72" target="v69">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e111" value="mint / burn" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;startArrow=block;startFill=1;" edge="1" parent="1" source="v56" target="v76">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e112" value="EAT checked" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v77" target="v78">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e113" value="signed prints and attestations" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v78" target="v55">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

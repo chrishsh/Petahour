@@ -1,0 +1,28 @@
+%% Petahour Labs on Canton - GPU warehouse receipt lifecycle (embedded in docs/05_state_machines.md).
+%% Source: BUILD_SPEC b.8 (ReceiptMintRequest, Issuer_ApproveMint, WarehouseReceipt, PledgedReceipt), b.9.6 (post, withdraw, liquidate), b.12 (StandingBid_Fill).
+stateDiagram-v2
+  direction LR
+  [*] --> Requested : the host creates a ReceiptMintRequest against a custodian BailmentRecord
+  Requested --> [*] : MintRequest_Cancel by the host
+  Requested --> Minted : Issuer_ApproveMint checks 0 to 6, then MintRequest_Fill
+  Minted --> Minted : Receipt_Split by the owner
+  Minted --> Transferred : Receipt_OfferTransfer, then ReceiptOffer_Accept by an eligible new owner
+  Transferred --> Transferred : another offer and accept
+  Minted --> Pledged : OpPostCollateral, direct pledge without a wrapper
+  Transferred --> Pledged : OpPostCollateral
+  Pledged --> Released : Pledged_Release inside OpWithdrawCollateral
+  Pledged --> Seized : Pledged_Release inside OpLiquidate or StandingBid_Fill
+  Pledged --> Split : partial release or seizure of the last lot
+  Split --> Pledged : the remainder PledgedReceipt keeps the lien, id receiptId/n
+  Split --> Released : the released part
+  Split --> Seized : the seized part
+  Released --> [*] : a new WarehouseReceipt owned by the borrower
+  Seized --> [*] : a new WarehouseReceipt owned by the liquidator
+  note right of Minted
+    CapacityRegistry.encumberedHours grows by gpuHours
+    and is never released (Solidity parity, edge 1).
+  end note
+  note left of Pledged
+    Post refuses a receipt that is expired (labs/ReceiptExpired),
+    of another SKU (labs/WrongSku) or past the pool maturity (labs/BucketMismatch).
+  end note

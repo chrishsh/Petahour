@@ -1,0 +1,112 @@
+-- | Borrower positions (BUILD_SPEC b.9.8): one `LoanPosition` contract per borrower and
+-- position id.
+--
+-- On Ethereum a Morpho-style market keeps `position[id][borrower]` in one storage map.
+-- On Canton a map on the hot `PoolLedger` contract would make every borrower contend on
+-- one record, and would show every borrower's debt to everyone who can see the ledger.
+-- So each position is its own contract:
+--
+--   * signatories `ops` AND `borrower`: the borrower's participant co-signs (and so sees)
+--     its own position only; another borrower never sees it (sub-transaction privacy);
+--   * the numbers are the kernel's `PositionState` (Labs.Pool.State): borrow shares in
+--     atoms, collateral in GPU-hours (18 dp, i.e. hour atoms / 1e18) and the origination
+--     watermark `feePaidUpTo`;
+--   * `pledgedCids` lists the `PledgedReceipt` liens behind the collateral, so a receipt's
+--     provenance (passport, expiry, bailment) travels with the loan;
+--   * only labs-ops (pool code inside a batch) can change it: `LoanPosition_Apply` writes
+--     the state the batch computed, once per batch (version + 1). Because the contract is
+--     signed by the borrower too, the body of that choice can re-create it with both
+--     authorities even during a third-party liquidation (BUILD_SPEC b.13).
+--
+-- Duplicates are harmless: two `LoanPosition`s with the same id behave like two
+-- addresses of the same borrower; a batch uses the first one it resolves.
+module Labs.Pool.Position
+  ( LoanPosition(..)
+  , LoanPosition_Apply(..)
+  , LoanPosition_Close(..)
+  , lotOfPledged
+  , positionStateOf
+  , positionKey
+  ) where
+
+import Labs.Errors
+import Labs.Pool.State
+import Labs.Receipts (PledgedLot(..), PledgedReceipt(..))
+import Labs.Types
+import Labs.Units (atomsToHours, hoursToAtoms)
+
+-- | One borrower position of one pool.
+template LoanPosition
+  with
+    ops : Party
+    borrower : Party
+    poolId : PoolId
+    positionId : Text
+    borrowShares : Numeric 0                     -- ^ borrow share atoms
+    collateralHours : Numeric 18                 -- ^ GPU-hours pledged
+    feePaidUpTo : Numeric 0                      -- ^ debt balance origination was paid on
+    pledgedCids : [ContractId PledgedReceipt]    -- ^ the liens behind `collateralHours`
+    version : Int                                -- ^ bumped by every write (audit aid)
+  where
+    signatory ops, borrower
+    ensure borrowShares >= 0.0 && collateralHours >= 0.0 && feePaidUpTo >= 0.0 && version >= 0
+
+    -- | Write the state a batch computed (once per batch). Only labs-ops, i.e. only the
+    -- pool's batch code, can call it.
+    choice LoanPosition_Apply : ContractId LoanPosition
+      with
+        next : PositionState
+      controller ops
+      do
+        create this with
+          borrowShares = next.borrowShares
+          collateralHours = atomsToHours next.collateral
+          feePaidUpTo = next.feePaidUpTo
+          pledgedCids = map fst next.lots
+          version = version + 1
+
+    -- | Archive an empty position (no debt, no collateral, no liens). `feePaidUpTo` is a
+    -- watermark, not a balance, so it may stay non-zero.
+    choice LoanPosition_Close : ()
+      controller ops
+      do
+        labsRequire (borrowShares == 0.0 && collateralHours == 0.0 && null pledgedCids)
+          "StillHasValue" failedPrecondition
+          [("borrowShares", show borrowShares), ("collateralHours", show collateralHours)]
+
+-- | The cache key of a position inside a batch: (borrower, position id).
+positionKey : LoanPosition -> (Party, Text)
+positionKey p = (p.borrower, p.positionId)
+
+-- | The lot data of a lien (the kernel works on lots, the ledger on contracts).
+lotOfPledged : PledgedReceipt -> PledgedLot
+lotOfPledged r = PledgedLot with
+  receiptId = r.receiptId
+  passportId = r.passportId
+  sku = r.sku
+  hours = r.gpuHours
+  expiry = r.expiry
+  bailmentHash = r.bailmentHash
+  custodian = r.custodian
+  compliance = r.compliance
+
+-- | Rebuild the kernel's `PositionState` from the contract: fetch every lien (to get its
+-- lot data) and check that it really backs THIS position. A lien of another position,
+-- borrower or registry means the position contract is corrupt: abort (hard).
+positionStateOf : LoanPosition -> Update PositionState
+positionStateOf p = do
+  lots <- forA p.pledgedCids \cid -> do
+    r <- fetch cid
+    labsRequire (r.registry == p.ops && r.owner == p.borrower && r.poolId == p.poolId && r.positionId == p.positionId)
+      "NegativeState" failedPrecondition [("reason", "foreignLien"), ("receiptId", r.receiptId)]
+    pure (cid, lotOfPledged r)
+  let collateral = hoursToAtoms p.collateralHours
+      pledged = sum [ hoursToAtoms l.hours | (_, l) <- lots ]
+  -- The liens must add up to the recorded collateral (an internal consistency check).
+  labsRequire (pledged == collateral) "NegativeState" failedPrecondition
+    [("reason", "liensDoNotMatchCollateral"), ("pledged", show pledged), ("collateral", show collateral)]
+  pure PositionState with
+    borrowShares = p.borrowShares
+    collateral
+    feePaidUpTo = p.feePaidUpTo
+    lots

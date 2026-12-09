@@ -1,0 +1,176 @@
+-- | Compute passports and pod attestations of the Petahour core (BUILD_SPEC b.2).
+-- Port of `ComputePassport.sol` and the attestation part of the federation flow.
+--
+-- Canton concepts used here:
+--   * The Petahour registry is the only signatory. Labs parties are readers (observers)
+--     and use these contracts as evidence in their own transactions (for example the
+--     receipt issuer checks `isAttested` before minting a warehouse receipt).
+--   * `AttestationState` is an *allocator* contract: one per passport, archived and
+--     re-created on every attestation, so `issuedAt` is strictly increasing per passport
+--     (anti-replay without contract keys; SC-06).
+--   * `PodAttestation` re-verifies the federation quorum in its `ensure` clause.
+module Petahour.Passport
+  ( ComputePassport(..)
+  , Passport_SetSuspended(..)
+  , AttestationState(..)
+  , Attestation_Record(..)
+  , PodAttestation(..)
+  , AttestationFields(..)
+  , attestationMessageOf
+  , attestationMessage
+  , attestationFieldsOf
+  , isAttested
+  ) where
+
+import DA.Crypto.Text (toHex)
+import DA.Fail (invalidArgument, failedPrecondition)
+import DA.Time (isLedgerTimeGE)
+import Petahour.Crypto
+import Petahour.Errors
+
+-- | A registered GPU host ("compute passport"). `gpuCount` drives the physical capacity
+-- that Labs allows to be pledged (SC-07).
+template ComputePassport
+  with
+    registry : Party
+    readers : [Party]
+    passportId : Text
+    host : Party
+    sku : Text
+    gpuCount : Int
+    suspended : Bool
+    teeKeyHex : Text
+  where
+    signatory registry
+    observer readers, host
+    ensure gpuCount > 0
+
+    -- | Suspend or reinstate the host. A suspended passport is never "attested".
+    choice Passport_SetSuspended : ContractId ComputePassport
+      with
+        flag : Bool
+      controller registry
+      do create this with suspended = flag
+
+-- | The signed fields of one attestation.
+data AttestationFields = AttestationFields with
+    universeId : Text
+    passportId : Text
+    measurementHash : Text      -- ^ expected TEE measurement (from the mock NRAS EAT)
+    eatHash : Text              -- ^ hash of the entity attestation token
+    nonce : Text                -- ^ keccak(teeKey || issuedAt || random32), produced off-ledger
+    issuedAt : Time
+    validUntil : Time
+  deriving (Eq, Show)
+
+-- | Canonical, domain-separated attestation message (BUILD_SPEC b.2).
+attestationMessageOf : AttestationFields -> Keyset -> Text
+attestationMessageOf f ks =
+  "PETAHOUR-ATTEST-V1|" <> f.universeId <> "|" <> f.passportId
+    <> "|meas=" <> f.measurementHash
+    <> "|eat=" <> f.eatHash
+    <> "|nonce=" <> f.nonce
+    <> "|issuedAt=" <> show (microsSinceEpoch f.issuedAt)
+    <> "|validUntil=" <> show (microsSinceEpoch f.validUntil)
+    <> "|keyset=" <> keysetHash ks
+
+-- | The signed fields of a stored attestation.
+attestationFieldsOf : PodAttestation -> AttestationFields
+attestationFieldsOf a = AttestationFields with
+  universeId = a.universeId
+  passportId = a.passportId
+  measurementHash = a.measurementHash
+  eatHash = a.eatHash
+  nonce = a.nonce
+  issuedAt = a.issuedAt
+  validUntil = a.validUntil
+
+-- | The message a stored attestation must carry a quorum for.
+attestationMessage : PodAttestation -> Text
+attestationMessage a = attestationMessageOf (attestationFieldsOf a) a.keyset
+
+-- | Per-passport allocator of attestations (monotonic issuedAt).
+template AttestationState
+  with
+    registry : Party
+    readers : [Party]
+    passportId : Text
+    lastIssuedAt : Optional Time
+    keyset : Keyset
+    universeId : Text
+  where
+    signatory registry
+    observer readers
+    ensure validKeyset keyset
+
+    -- | Record a federation-signed attestation. Checks, in order:
+    --   issuedAt <= lastIssuedAt          -> labs/AttestationReplay
+    --   validUntil <= issuedAt            -> labs/BadValidity
+    --   issuedAt later than ledger time   -> labs/FutureAsOf
+    --   no valid quorum                   -> labs/QuorumNotMet
+    choice Attestation_Record : (ContractId AttestationState, ContractId PodAttestation)
+      with
+        measurementHash : Text
+        eatHash : Text
+        nonce : Text
+        issuedAt : Time
+        validUntil : Time
+        sigs : [(Int, Text)]
+      controller registry
+      do
+        case lastIssuedAt of
+          None -> pure ()
+          Some lastT -> requireLabs (issuedAt > lastT) "AttestationReplay" failedPrecondition
+            [("last", show (microsSinceEpoch lastT)), ("got", show (microsSinceEpoch issuedAt))]
+        requireLabs (validUntil > issuedAt) "BadValidity" invalidArgument
+          [("issuedAt", show (microsSinceEpoch issuedAt)), ("validUntil", show (microsSinceEpoch validUntil))]
+        notFuture <- isLedgerTimeGE issuedAt
+        requireLabs notFuture "FutureAsOf" failedPrecondition [("issuedAt", show (microsSinceEpoch issuedAt))]
+        let fields = AttestationFields with
+              universeId = universeId
+              passportId = passportId
+              measurementHash = measurementHash
+              eatHash = eatHash
+              nonce = nonce
+              issuedAt = issuedAt
+              validUntil = validUntil
+        requireLabs (quorumOk (toHex (attestationMessageOf fields keyset)) sigs keyset) "QuorumNotMet" invalidArgument
+          [("signatures", show (length sigs)), ("threshold", show keyset.threshold)]
+        attCid <- create PodAttestation with
+          registry = registry
+          readers = readers
+          passportId = passportId
+          measurementHash = measurementHash
+          eatHash = eatHash
+          nonce = nonce
+          issuedAt = issuedAt
+          validUntil = validUntil
+          keyset = keyset
+          universeId = universeId
+          sigs = sigs
+        stateCid <- create this with lastIssuedAt = Some issuedAt
+        pure (stateCid, attCid)
+
+-- | A federation-signed statement that a pod ran the expected measurement until validUntil.
+template PodAttestation
+  with
+    registry : Party
+    readers : [Party]
+    passportId : Text
+    measurementHash : Text
+    eatHash : Text
+    nonce : Text
+    issuedAt : Time
+    validUntil : Time
+    keyset : Keyset
+    universeId : Text
+    sigs : [(Int, Text)]
+  where
+    signatory registry
+    observer readers
+    ensure quorumOk (toHex (attestationMessage this)) sigs keyset
+
+-- | Solidity parity: `validUntil >= now && !suspended`, for the same passport.
+isAttested : ComputePassport -> PodAttestation -> Time -> Bool
+isAttested passport att t =
+  att.passportId == passport.passportId && not passport.suspended && t <= att.validUntil

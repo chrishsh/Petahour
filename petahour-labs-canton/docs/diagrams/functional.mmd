@@ -1,0 +1,95 @@
+%% Petahour Labs on Canton - functional architecture (embedded in docs/01_functional_architecture.md).
+%% Two planes are drawn separately: A = money (thick arrows), B = information (dotted arrows).
+%% Edge tags C1..C10 refer to the capability list in the legend and in the doc.
+flowchart TB
+  subgraph LEGEND["Capabilities"]
+    direction LR
+    cap["C1 onboard | C2 attest | C3 issue receipts | C4 price | C5 lend<br/>C6 accrue | C7 settle | C8 distribute | C9 liquidate | C10 pay the licence<br/>thick arrow = value moves (USDCx or GPU-hour collateral), dotted arrow = data only"]
+  end
+
+  subgraph MONEY["A. MONEY PLANE - USDCx cash and pledged GPU-hour collateral, all on the Global Synchronizer"]
+    direction LR
+    m_slp["Senior LPs<br/>(TrancheHolding SR)"]
+    m_flp["First-loss LPs<br/>(TrancheHolding JR)"]
+    m_bor["Borrowers<br/>(GPU hosts)"]
+    m_liq["Liquidators and<br/>Labs desk backstop"]
+    m_cur["Curator<br/>(labs-curator)"]
+    m_lt["Labs treasury<br/>(external party, HSM 2-of-3)"]
+    m_ph["Petahour treasury<br/>(licence receiver)"]
+    m_usdc["USDCx registry<br/>(usdcx-admin)"]
+    m_xr["Circle xReserve<br/>(USDC on Ethereum)"]
+    subgraph m_labs["Petahour Labs pool - owned by labs-ops (2-of-3), written only by the single-writer batch"]
+      direction TB
+      m_pool["PoolLedger cash<br/>vault idle + market cash"]
+      m_col["Pledged receipts<br/>(PledgedReceipt liens per position)"]
+      m_tre["TreasuryLedger<br/>(Labs treasury book)"]
+    end
+    m_slp ==>|"C5 deposit (CIP-56 Allocation)"| m_pool
+    m_pool ==>|"C8 withdraw / redeem (preapproved transfer)"| m_slp
+    m_flp ==>|"C5 first-loss deposit (Allocation)"| m_pool
+    m_pool ==>|"C8 first-loss withdraw / redeem"| m_flp
+    m_bor ==>|"C5 post receipts (direct pledge, no wrapper)"| m_col
+    m_col ==>|"C5 release on withdraw-collateral"| m_bor
+    m_pool ==>|"C5 borrow proceeds minus fee (preapproved)"| m_bor
+    m_bor ==>|"C5 repay (Allocation, refund of excess)"| m_pool
+    m_pool ==>|"C5 origination 0.5% on growth"| m_tre
+    m_pool ==>|"C7 curator fee 10% above HWM (shares, then cash)"| m_tre
+    m_cur ==>|"C5 allocate / deallocate: idle to market and back"| m_pool
+    m_liq ==>|"C9 repay at discount (Allocation or StandingBid lock)"| m_pool
+    m_col ==>|"C9 seized receipts (FIFO by expiry)"| m_liq
+    m_tre ==>|"C8 co-invest 25% of first-loss"| m_pool
+    m_pool ==>|"C8 redeem co-investment"| m_tre
+    m_lt ==>|"fund the treasury book"| m_tre
+    m_tre ==>|"withdraw, licence cleared first"| m_lt
+    m_tre ==>|"C10 licence 10 bp a year on loan-seconds"| m_ph
+    m_xr ==>|"mint USDCx after 13-15 min Ethereum finality"| m_usdc
+    m_usdc ==>|"burn and release USDC"| m_xr
+    m_usdc ==>|"admin co-signs every USDCx holding"| m_pool
+  end
+
+  subgraph INFO["B. INFORMATION PLANE - credentials, attestations, prices and read models (no value moves)"]
+    direction LR
+    i_users["LPs, borrowers,<br/>liquidators"]
+    i_kyc["KYC / sanctions<br/>provider"]
+    i_comp["labs-compliance 2-of-3<br/>and labs-kyc-officer"]
+    i_nras["NVIDIA NRAS<br/>(ES384 EAT)"]
+    i_fed["TCPI federation 2-of-3<br/>fed_petahour, fed_nchc, fed_odm"]
+    i_reg["petahour-registry<br/>passports and PodAttestations"]
+    i_ora["petahour-oracle<br/>TcpiFeed and TcpiRound"]
+    i_cust["Custodian<br/>(warehouse bailee)"]
+    i_iss["labs-issuer<br/>(IssuerDelegation)"]
+    i_mon["Monitors on P-L and P-T<br/>(PQS read models)"]
+    i_ph["Petahour<br/>(licence receiver)"]
+    i_aud["Auditors and<br/>snapshot readers"]
+    subgraph i_labs["Petahour Labs ledger state (signatory labs-ops)"]
+      direction TB
+      i_cred["LabsMember credentials<br/>and FreezeList"]
+      i_cfg["OracleConfig<br/>84% haircut, 2-day fail-closed"]
+      i_cap["CapacityRegistry and<br/>WarehouseReceipts"]
+      i_book["PoolLedger, LoanPositions,<br/>TrancheHoldings, PoolIntents"]
+      i_snap["PoolSnapshot, LicenceLedger,<br/>CuratorFeeLedger"]
+    end
+    i_users -.->|"C1 screening request (names stay off-ledger)"| i_kyc
+    i_kyc -.->|"C1 ScreeningResult: caseRef, country, class, flags"| i_comp
+    i_comp -.->|"C1 issue, renew, freeze, unfreeze (2-of-3)"| i_cred
+    i_nras -.->|"C2 EAT verified off-ledger"| i_fed
+    i_fed -.->|"C2 2-of-3 signed attestation"| i_reg
+    i_fed -.->|"C4 2-of-3 signed TCPI print"| i_ora
+    i_reg -.->|"C3 passport and attestation (read only)"| i_iss
+    i_cust -.->|"C3 BailmentRecord (UCC Art. 7 hash)"| i_iss
+    i_iss -.->|"C3 approve mint: capacity, attestation, KYC, bailment"| i_cap
+    i_ora -.->|"C4 feed read by the adapter"| i_cfg
+    i_cfg -.->|"C4 quote: price36, 3,091,200 atoms per GPU-hour at 3.68"| i_book
+    i_cred -.->|"C1 eligibility re-checked at batchTime"| i_book
+    i_users -.->|"C5 intents via IntentFactory_Submit"| i_book
+    i_book -.->|"C6 lazy accrual on market-mutating items"| i_book
+    i_book -.->|"C7 settle refreshes satellites"| i_snap
+    i_book -.->|"C9 positions via readAs labs-ops"| i_mon
+    i_mon -.->|"C9 LiquidationOpportunity (no position data)"| i_users
+    i_snap -.->|"C10 LicenceLedger (observer)"| i_ph
+    i_snap -.->|"PoolSnapshot (observer)"| i_aud
+    i_cust -.->|"daily ReserveAttestation"| i_aud
+  end
+
+  LEGEND ~~~ MONEY
+  MONEY ~~~ INFO

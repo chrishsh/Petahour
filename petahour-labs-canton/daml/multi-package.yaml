@@ -1,0 +1,19 @@
+# Petahour Labs on Canton: Daml multi-package (BUILD_SPEC section a).
+#
+# Packages and their dependency order:
+#   iface      CIP-56-shaped interfaces only (no templates)  -> upgrade-safe shim
+#   core-stub  Petahour core contracts that Labs only reads (TCPI feed, passports)
+#   mockcash   MockUsdcx registry (depends on iface)
+#   labs       Petahour Labs business logic (depends on iface and core-stub)
+#   test       Daml Script tests (depends on all four plus daml-script); never uploaded
+#
+# Build OUTSIDE Google Drive (the Drive file provider breaks .daml/ caches):
+#   rsync -a --delete --exclude .daml daml/ ~/.cache/petahour-labs-canton/daml/
+#   cd ~/.cache/petahour-labs-canton/daml && ~/.dpm/bin/dpm build --all
+sdk-version: 3.7.5
+packages:
+- ./iface
+- ./core-stub
+- ./mockcash
+- ./labs
+- ./test

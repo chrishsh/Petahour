@@ -1,0 +1,243 @@
+-- | T-GOV (BUILD_SPEC c.2): the 2-of-3 `OpsRules` vote that is the only way labs-ops acts
+-- outside its narrow delegations (ADR SC-01, SC-02, SC-17).
+--
+-- Canton / Daml concepts exercised here:
+--   * labs-ops never submits after bootstrap. Every test changes ops-signed state through
+--     propose -> approve -> execute, and `t_gov_x3` shows that a single member cannot
+--     create an ops-signed contract on its own (missing authority).
+--   * A vote is a contract signed by ops (`OpsVote`); approvals are recorded by consuming
+--     it and creating its successor, so approvals cannot be forged or replayed, and the
+--     executed vote is archived.
+--   * Expiry uses the ledger-time predicate `isLedgerTimeLT expiresAt`: the boundary
+--     (exactly expiresAt is already expired) is exact under static time.
+--   * A non-member is not an observer of `OpsRules`; to reach the membership check at all
+--     it needs the contract by explicit disclosure (`t_gov_03`).
+--
+-- The two pool actions (T-GOV-04, T-GOV-05; added by the integration stage once the pool
+-- ledger existed) show the other half of the pattern: a vote ARCHIVES an ops-signed pool
+-- contract and creates its successor (Daml contracts are immutable), so "pause the front
+-- door" or "change a limit" is a new `IntentFactory` / `PoolConfig`, and every contract
+-- that points to the old one is re-pointed in the same transaction.
+module Test.Governance where
+
+import Daml.Script
+import DA.Time (addRelTime, days)
+
+import Labs.Governance
+import Labs.Pool.Intent (IntentOp(..))
+import Labs.Receipts
+import Labs.Types
+import Test.Setup
+
+-- | An action that changes nothing harmful: register a fresh passport id.
+registerAction : World -> Text -> Script OpsAction
+registerAction w pid = do
+  (idxCid, _) <- passportIndex w
+  pure RegisterPassport with indexCid = idxCid; passportId = pid
+
+-- | T-GOV-01: execute with 1 approval -> VoteThreshold; with 2 -> ok.
+t_gov_01_executeNeedsThreshold : Script ()
+t_gov_01_executeNeedsThreshold = script do
+  w <- setupLabs ""
+  now <- getTime
+  action <- registerAction w "P-GOV-1"
+  v1 <- expectOk "propose" (tryPropose w w.mLabs action (addRelTime now (days 1)))
+  expectLabsErrorMeta "VoteThreshold" [("approvals", "1"), ("threshold", "2")] (tryExecute w w.mLabs v1)
+  v2 <- expectOk "approve" (tryApprove w.mTrustee v1)
+  r <- expectOk "execute" (tryExecute w w.mAdmin v2)
+  case r of
+    PassportRegistered{} -> pure ()
+    _ -> abort ("unexpected result " <> show r)
+  (_, cap) <- capacityOf w "P-GOV-1"
+  assertEqual "fresh registry" (0, 0) (cap.encumberedHours, cap.receiptsIssued)
+  -- the executed vote is archived: executing it again fails (no replay)
+  r2 <- tryExecute w w.mLabs v2
+  case r2 of
+    Left _ -> pure ()
+    Right _ -> abort "an executed vote must not execute twice"
+
+-- | T-GOV-02: execute (or approve) at or after expiresAt -> VoteExpired; one second
+-- before is still fine.
+t_gov_02_executeAfterExpiry : Script ()
+t_gov_02_executeAfterExpiry = script do
+  w <- setupLabs ""
+  -- vote A: executed at expiresAt - 1 s -> ok
+  now <- getTime
+  actionA <- registerAction w "P-GOV-A"
+  a1 <- expectOk "propose A" (tryPropose w w.mLabs actionA (addRelTime now (secondsRel 3600)))
+  a2 <- expectOk "approve A" (tryApprove w.mTrustee a1)
+  advance 3599
+  _ <- expectOk "execute A at expiresAt - 1 s" (tryExecute w w.mLabs a2)
+  -- vote B: executed exactly at expiresAt -> VoteExpired
+  now2 <- getTime
+  actionB <- registerAction w "P-GOV-B"
+  b1 <- expectOk "propose B" (tryPropose w w.mLabs actionB (addRelTime now2 (secondsRel 3600)))
+  b2 <- expectOk "approve B" (tryApprove w.mTrustee b1)
+  advance 3600
+  _ <- expectLabsError "VoteExpired" (tryExecute w w.mLabs b2)
+  -- approving an expired vote, or proposing one that is already expired, fails too
+  _ <- expectLabsError "VoteExpired" (tryApprove w.mAdmin b2)
+  now3 <- getTime
+  _ <- expectLabsError "VoteExpired" (tryPropose w w.mLabs actionB now3)
+  pure ()
+
+-- | T-GOV-03: a non-member cannot propose (labs/NotMember), nor approve or execute.
+t_gov_03_nonMemberCannotPropose : Script ()
+t_gov_03_nonMemberCannotPropose = script do
+  w <- setupLabs ""
+  now <- getTime
+  rules <- opsRules w
+  action <- registerAction w "P-GOV-3"
+  -- The outsider does not observe OpsRules. With the contract disclosed it reaches the
+  -- choice, and the ledger refuses it on membership.
+  Some rulesD <- queryDisclosure w.mLabs rules
+  expectLabsErrorMeta "NotMember" [("who", partyToText w.outsider)] $
+    trySubmit (actAs w.outsider <> disclose rulesD)
+      (exerciseCmd rules OpsRules_Propose with proposer = w.outsider; action; expiresAt = addRelTime now (days 1))
+  -- a member's vote cannot be approved or executed by the outsider either
+  v1 <- expectOk "propose" (tryPropose w w.mLabs action (addRelTime now (days 1)))
+  Some voteD <- queryDisclosure w.mLabs v1
+  _ <- expectLabsError "NotMember" $
+    trySubmit (actAs w.outsider <> disclose voteD) (exerciseCmd v1 OpsVote_Approve with approver = w.outsider)
+  v2 <- expectOk "approve" (tryApprove w.mTrustee v1)
+  _ <- expectLabsError "NotMember" $
+    trySubmit (actAs w.outsider <> disclose rulesD)
+      (exerciseCmd rules OpsRules_Execute with executor = w.outsider; voteCid = v2)
+  pure ()
+
+-- | Extra: an approval counts once. The proposer approving again -> AlreadyRegistered,
+-- and the vote still lacks the threshold.
+t_gov_x1_duplicateApprovalRejected : Script ()
+t_gov_x1_duplicateApprovalRejected = script do
+  w <- setupLabs ""
+  now <- getTime
+  action <- registerAction w "P-GOV-X1"
+  v1 <- expectOk "propose" (tryPropose w w.mLabs action (addRelTime now (days 1)))
+  _ <- expectLabsError "AlreadyRegistered" (tryApprove w.mLabs v1)
+  _ <- expectLabsError "VoteThreshold" (tryExecute w w.mLabs v1)
+  pure ()
+
+-- | Extra (SC-02): the batcher delegation is switched off and rotated by votes only.
+-- The delegation is created at bootstrap here; in the pool stage `CreatePool` creates it.
+t_gov_x2_batcherDelegationRotateAndDeactivate : Script ()
+t_gov_x2_batcherDelegationRotateAndDeactivate = script do
+  w <- setupLabs ""
+  let pid = PoolId "B200" "2028Q1"
+  d0 <- submit w.ops do createCmd BatcherDelegation with ops = w.ops; batcher = w.batcher; poolId = pid; active = True
+  r1 <- opsVote w SetBatcherActive with delegationCid = d0; active = False
+  d1 <- case r1 of
+    BatcherDelegationUpdated{..} -> pure batcherDelegationCid
+    _ -> abort ("unexpected result " <> show r1)
+  Some bd1 <- queryContractId w.ops d1
+  assertEqual "deactivated" False bd1.active
+  standby <- allocateParty "labs-batcher-standby"
+  r2 <- opsVote w RotateBatcher with delegationCid = d1; newBatcher = standby
+  d2 <- case r2 of
+    BatcherDelegationUpdated{..} -> pure batcherDelegationCid
+    _ -> abort ("unexpected result " <> show r2)
+  Some bd2 <- queryContractId w.ops d2
+  assertEqual "rotated" (standby, False, pid) (bd2.batcher, bd2.active, bd2.poolId)
+  -- the old batcher no longer sees any delegation
+  old <- query @BatcherDelegation w.batcher
+  assertEqual "old batcher has no delegation" 0 (length old)
+
+-- | Extra (SC-01): one member alone cannot create ops-signed state; the authority of
+-- labs-ops only exists inside the vote and delegation choices.
+t_gov_x3_memberCannotActAsOps : Script ()
+t_gov_x3_memberCannotActAsOps = script do
+  w <- setupLabs ""
+  (_, cfg) <- oracleConfig w
+  expectAuthorizationFailure "member creates an OracleConfig" $
+    trySubmit w.mLabs (createCmd cfg with expectedKeysetHash = "00")
+  expectAuthorizationFailure "issuer creates its own delegation" $
+    trySubmit w.issuer (createCmd IssuerDelegation with
+      ops = w.ops; issuer = w.issuer; active = True; mode = Hardened; universeId = harnessUniverseId
+      compliance = w.compliance; passportRegistry = w.petahourRegistry)
+
+-- | Extra: delegations created by votes carry exactly the voted fields.
+t_gov_x4_delegationsCreatedByVote : Script ()
+t_gov_x4_delegationsCreatedByVote = script do
+  w <- setupLabs ""
+  r <- opsVote w (createIssuerAction w Hardened)
+  case r of
+    IssuerDelegationCreated{..} -> do
+      Some d <- queryContractId w.issuer issuerDelegationCid
+      assertEqual "issuer delegation"
+        IssuerDelegation with
+          ops = w.ops; issuer = w.issuer; active = True; mode = Hardened; universeId = harnessUniverseId
+          compliance = w.compliance; passportRegistry = w.petahourRegistry
+        d
+    _ -> abort ("unexpected result " <> show r)
+  let pid = PoolId "B200" "2028Q1"
+  r2 <- opsVote w CreateMonitorDelegation with monitor = w.monitor; poolId = pid; liquidators = [w.liquidator1]
+  case r2 of
+    MonitorDelegationCreated{..} -> do
+      Some m <- queryContractId w.monitor monitorDelegationCid
+      assertEqual "monitor delegation" (w.ops, w.monitor, pid) (m.ops, m.monitor, m.poolId)
+    _ -> abort ("unexpected result " <> show r2)
+
+-- ---------------------------------------------------------------------------------------
+-- Pool actions (T-GOV-04, T-GOV-05)
+-- ---------------------------------------------------------------------------------------
+
+-- | T-GOV-04: a `SetIntentsPaused True` vote replaces the pool's `IntentFactory` with a
+-- paused copy; `IntentFactory_Submit` then fails with IntentsPaused before any other check.
+-- Unpausing (a second vote) opens the front door again with the same request.
+t_gov_04_pausedFactoryRefusesIntents : Script ()
+t_gov_04_pausedFactoryRefusesIntents = script do
+  w <- setupWorld Parity defaultParams
+  let pid = defaultPoolId
+  (factoryCid, f0) <- factoryOf w pid
+  assertEqual "factory starts open" False f0.paused
+  r <- opsVote w SetIntentsPaused with factoryCid; paused = True
+  pausedCid <- case r of
+    IntentsPausedSet{factoryCid = c} -> pure c
+    _ -> abort ("unexpected result " <> show r)
+  (pausedCid', f1) <- factoryOf w pid
+  assertEqual "the paused factory replaced the open one" pausedCid pausedCid'
+  assertEqual "paused" (f0 with paused = True) f1
+  spec <- intentSpec w pid w.senior1 "gov04" (OpSeniorDeposit 100.0)
+  expectLabsErrorMeta "IntentsPaused" [("poolId", poolIdText pid)] (tryIntent w spec)
+  -- the same request passes once a vote unpauses the factory
+  _ <- opsVote w SetIntentsPaused with factoryCid = pausedCid; paused = False
+  (_, f2) <- factoryOf w pid
+  assertEqual "open again" f0 f2
+  spec' <- intentSpec w pid w.senior1 "gov04b" (OpSeniorDeposit 100.0)
+  _ <- expectOk "intent after unpause" (tryIntent w spec')
+  pure ()
+
+-- | T-GOV-05: `UpdatePoolOps` changes the non-economic limits only. maxItems 100 -> 7; the
+-- new `PoolConfig` equals the old one except for maxItems (every economic parameter is
+-- unchanged); the `PoolLedger` and `IntentFactory` are re-pointed to it with their state
+-- unchanged; the old config is archived. A zero limit is refused (BatchTooLarge).
+t_gov_05_updatePoolOpsChangesOnlyLimits : Script ()
+t_gov_05_updatePoolOpsChangesOnlyLimits = script do
+  w <- setupWorld Parity defaultParams
+  let pid = defaultPoolId
+  (configCid, c0) <- poolConfigOf w pid
+  (ledgerCid, l0) <- ledgerOf w pid
+  (factoryCid, f0) <- factoryOf w pid
+  assertEqual "c.0 maxItems" 100 c0.config.maxItems
+  let update n = UpdatePoolOps with
+        configCid; maxItems = n; maxPerRequester = c0.config.maxPerRequester
+        escapeGrace = c0.config.escapeGrace; ledgerCid; factoryCid
+  -- a zero limit is refused at execution
+  now <- getTime
+  v <- expectOk "propose" (tryPropose w w.mLabs (update 0) (addRelTime now (days 1)))
+  v2 <- expectOk "approve" (tryApprove w.mTrustee v)
+  _ <- expectLabsError "BatchTooLarge" (tryExecute w w.mLabs v2)
+  -- maxItems 7
+  r <- opsVote w (update 7)
+  newConfigCid <- case r of
+    PoolOpsUpdated{configCid = c} -> pure c
+    _ -> abort ("unexpected result " <> show r)
+  (configCid', c1) <- poolConfigOf w pid
+  assertEqual "the ledger points to the new config" newConfigCid configCid'
+  assertEqual "maxItems changed" 7 c1.config.maxItems
+  assertEqual "everything else unchanged (economic parameters included)" (c0 with config = c0.config with maxItems = 7) c1
+  (_, l1) <- ledgerOf w pid
+  assertEqual "ledger state unchanged, re-pointed" (l0 with configCid = newConfigCid) l1
+  (_, f1) <- factoryOf w pid
+  assertEqual "factory unchanged, re-pointed" (f0 with configCid = newConfigCid) f1
+  old <- queryContractId w.ops configCid
+  assertEqual "old config archived" None old

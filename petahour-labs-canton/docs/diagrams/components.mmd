@@ -1,0 +1,91 @@
+%% Petahour Labs on Canton - PoC components: Python modules against Daml packages
+%% (embedded in docs/02_technical_architecture.md). Arrows read "uses" / "depends on".
+flowchart LR
+  nb["notebooks/petahour_labs_canton_poc.ipynb<br/>cells N00-N52"]
+
+  subgraph PY["offchain/petahour_canton - Python 3.13, runtime deps: requests, cryptography, pandas, matplotlib"]
+    direction TB
+    subgraph ORCH["orchestrator/"]
+      world["world.py - World facade<br/>offline() Tier A / live() Tier B"]
+      batcher["batcher.py - single-writer batcher<br/>order, quotas, adaptive K, bisect"]
+      monitor["monitor.py - health monitor<br/>submits Monitor_Flag"]
+      scen["scenarios.py - s01 to s17"]
+    end
+    subgraph LEDGER["ledger/ - one LedgerApi, two implementations"]
+      api["api.py - LedgerApi protocol<br/>Submission, TxResult, Event"]
+      jclient["json_api.py - JsonLedgerClient<br/>JSON Ledger API v2 over requests"]
+      values["values.py - Daml-LF JSON codec"]
+      tmpl["templates.py - package-name template ids"]
+    end
+    errors["errors.py - LabsError, TransportError,<br/>retry map (b.4)"]
+    subgraph SIM["sim/ - CantonSim, an in-memory model of Canton"]
+      simc["canton.py - CantonSim(LedgerApi)"]
+      simx["topology, bft, confirm, privacy,<br/>clock, reassign, traffic"]
+      handlers["handlers/* - executable model<br/>of every Daml template and choice"]
+    end
+    subgraph REF["reference/ - exact Python port"]
+      pool["pool.py - views, mutators, step, apply_batch"]
+      refx["receipts.py, oracle.py, model.py, traces.py"]
+    end
+    atoms["atoms.py - atom kernel twin<br/>of Labs.Math and Labs.Units"]
+    crypto["crypto/ - keccak (pure + fast),<br/>secp256k1 low-S, canonical messages"]
+    mocks["mocks/ - Silicon Data, TCPI federation, NRAS,<br/>KYC, custodian, liquidator bot, MockServer 127.0.0.1"]
+    reports["reports/ - tables, charts, EVM comparison"]
+  end
+
+  subgraph DAML["daml/ - SDK 3.7.5, five packages, built outside Drive"]
+    direction TB
+    iface["petahour-labs-iface<br/>Labs.Iface: Types, Holding, Allocation, Transfer"]
+    corestub["petahour-core-stub<br/>Petahour: Crypto, Oracle, Passport"]
+    mockcash["petahour-labs-mockcash<br/>MockCash.Usdcx"]
+    labscore["petahour-labs-core<br/>Labs: Types, Errors, Math, Units, Time, Crypto,<br/>Governance, Membership, Oracle, Receipts, Reserve,<br/>Treasury, Pool.*, Liquidation"]
+    testpkg["petahour-labs-test<br/>Test: Setup, Vectors, Traces, ... S6, Mutants"]
+  end
+
+  subgraph RUN["Runtimes"]
+    direction TB
+    ide["dpm test / dpm script --ide-ledger<br/>--static-time (time travel allowed)"]
+    sbx["dpm sandbox --multi-sync<br/>JSON API 7575, 7864, 8864"]
+  end
+
+  vec["tests/vectors/*.json<br/>math, tcpi, attestation, eip712, trace_*"]
+
+  nb --> world
+  world --> batcher
+  world --> monitor
+  world --> scen
+  world --> mocks
+  world --> reports
+  batcher --> api
+  monitor --> api
+  monitor --> pool
+  api -->|"implemented by"| jclient
+  api -->|"implemented by"| simc
+  jclient --> values
+  jclient --> tmpl
+  jclient --> errors
+  simc --> simx
+  simc --> handlers
+  handlers --> pool
+  handlers --> refx
+  pool --> atoms
+  refx --> crypto
+  mocks --> crypto
+  atoms -->|"math_vectors"| vec
+  crypto -->|"tcpi and attestation vectors"| vec
+  refx -->|"trace_*.json"| vec
+  vec -->|"gen_vectors.py, gen_trace_module.py"| testpkg
+  mockcash --> iface
+  labscore --> iface
+  labscore --> corestub
+  testpkg --> labscore
+  testpkg --> mockcash
+  testpkg --> corestub
+  testpkg --> ide
+  labscore -->|"DARs uploaded per synchronizer"| sbx
+  mockcash -->|"DAR"| sbx
+  corestub -->|"DAR"| sbx
+  jclient -->|"HTTP, Tier B only"| sbx
+  tmpl -.->|"names must match"| labscore
+  atoms -.->|"atom-exact twin"| labscore
+  handlers -.->|"same signatories, controllers, ensure"| labscore

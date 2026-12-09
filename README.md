@@ -15,6 +15,7 @@ A working, tested proof of concept of the Petahour on-chain architecture, coveri
 | Change or extend it | [docs/02_IMPLEMENTATION.md](docs/02_IMPLEMENTATION.md) |
 | Rebuild it with Claude Code | [00_CLAUDE_CODE_BUILD_PROMPT.md](00_CLAUDE_CODE_BUILD_PROMPT.md) |
 | See example output | [docs/sample-output/](docs/sample-output/) |
+| See the Canton Network version of Petahour Labs (Daml) | [petahour-labs-canton/README.md](petahour-labs-canton/README.md) |
 
 ## Quick start
 
@@ -46,6 +47,7 @@ README.md                              this file
 docs/                                  design, implementation, test report, install, manual
 mini-poc/                              the notebook
 petahour-poc/                          contracts, circuits, services, tests
+petahour-labs-canton/                  Petahour Labs on Canton: Daml, off-chain mocks, notebook, docs
 ```
 
 ## License

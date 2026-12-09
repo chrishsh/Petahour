@@ -1,0 +1,52 @@
+-- | Shared value types of the CIP-56-shaped token-standard shim (BUILD_SPEC b.1).
+--
+-- Canton concept: CIP-56 ("Canton Network token standard") defines a small set of
+-- interfaces (Holding, Allocation, TransferInstruction, ...) published in their own
+-- packages (`splice-api-token-holding-v1`, `splice-api-token-allocation-v1`). Every token
+-- registry (Amulet, USDCx, ...) implements them, so a wallet or an app such as Petahour
+-- Labs can hold and move any token without knowing the registry's own templates.
+--
+-- The real Splice DARs are not available offline, so this package mirrors the V1 names
+-- and field names one-to-one. Phase 1 swaps these modules for the real data-dependencies
+-- mechanically (same record shapes, same choice names).
+module Labs.Iface.Types
+  ( InstrumentId(..)
+  , Lock(..)
+  , Metadata(..)
+  , emptyMetadata
+  , metadataFromList
+  ) where
+
+import DA.TextMap (TextMap)
+import qualified DA.TextMap as TextMap
+import DA.Time (RelTime)
+
+-- | Identifies one instrument (token) of one registry. `admin` is the registry party
+-- (for USDCx the "usdcx-admin"); `id` is the registry-local name, for example "USDCx".
+data InstrumentId = InstrumentId with
+    admin : Party
+    id : Text
+  deriving (Eq, Show)
+
+-- | A lock on a holding. While a lock is active only the lock `holders` (together with
+-- the owner) may move the funds; this is how CIP-56 allocations reserve cash for a
+-- settlement without transferring it yet.
+data Lock = Lock with
+    holders : [Party]               -- ^ parties whose consent is needed to spend the locked funds
+    expiresAt : Optional Time       -- ^ absolute expiry; after it the owner may spend again
+    expiresAfter : Optional RelTime -- ^ relative expiry (informational in the PoC)
+    context : Optional Text         -- ^ human-readable reason, for example "allocation <ref>"
+  deriving (Eq, Show)
+
+-- | Free-form metadata, as in CIP-56 (`Splice.Api.Token.MetadataV1.Metadata`).
+data Metadata = Metadata with
+    values : TextMap Text
+  deriving (Eq, Show)
+
+-- | Metadata with no entries.
+emptyMetadata : Metadata
+emptyMetadata = Metadata with values = TextMap.empty
+
+-- | Convenience constructor from key-value pairs (later keys win on duplicates).
+metadataFromList : [(Text, Text)] -> Metadata
+metadataFromList kvs = Metadata with values = TextMap.fromList kvs

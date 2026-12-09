@@ -1,0 +1,69 @@
+-- | Preapproved one-step cash transfer: the Labs adapter point to a cash registry
+-- (BUILD_SPEC b.1).
+--
+-- Canton concept: in Daml nobody can be made a signatory of a contract without their
+-- authority. To *receive* a holding (whose signatories include the owner) a receiver must
+-- therefore consent in advance. CIP-56 registries offer a standing consent contract, the
+-- *transfer preapproval*, signed by the registry admin and the receiver. A sender can then
+-- pay in ONE transaction (no propose/accept round trip): the registry exercises the
+-- preapproval, whose signatories (admin, receiver) authorise creating the receiver's
+-- holding. This is the 1-step shape (about 4.4 kB on the wire versus 8.6 kB for
+-- propose/accept, per the cost model in the ADR).
+--
+-- The PoC implements `CashRegistry` in MockUsdcx; Phase 1 implements it as an adapter over
+-- the real USDCx registry. Labs core depends only on these interfaces, never on MockCash.
+module Labs.Iface.Transfer
+  ( CashTransferResult(..)
+  , CashRegistryView(..)
+  , CashRegistry(..)
+  , CashRegistry_TransferPreapproved(..)
+  , PreapprovalView(..)
+  , AnyPreapproval
+  ) where
+
+import Labs.Iface.Types
+import Labs.Iface.Holding
+
+-- | Result of a preapproved transfer.
+data CashTransferResult = CashTransferResult with
+    receiverHoldingCid : ContractId Holding
+    senderChangeCids : [ContractId Holding]
+  deriving (Eq, Show)
+
+-- | View of a cash registry: who administers it and which instrument it issues.
+data CashRegistryView = CashRegistryView with
+    admin : Party
+    instrumentId : InstrumentId
+  deriving (Eq, Show)
+
+-- | A cash registry that supports preapproved transfers.
+interface CashRegistry where
+  viewtype CashRegistryView
+
+  cashRegistry_transferPreapprovedImpl : ContractId CashRegistry -> CashRegistry_TransferPreapproved -> Update CashTransferResult
+
+  -- | Pay `amount` from `sender`'s unlocked `inputs` to `receiver`, using the receiver's
+  -- standing preapproval. Change goes back to the sender. Nonconsuming: the registry
+  -- rules contract is a long-lived "factory".
+  nonconsuming choice CashRegistry_TransferPreapproved : CashTransferResult
+    with
+      sender : Party
+      receiver : Party
+      amount : Decimal
+      inputs : [ContractId Holding]
+      preapprovalCid : ContractId AnyPreapproval
+      reference : Text
+    controller sender
+    do cashRegistry_transferPreapprovedImpl this self arg
+
+-- | View of a transfer preapproval. `providers` are the parties allowed to see (and so
+-- use) the preapproval in their transactions, for example labs-ops paying users.
+data PreapprovalView = PreapprovalView with
+    admin : Party
+    receiver : Party
+    providers : [Party]
+  deriving (Eq, Show)
+
+-- | Any registry's transfer preapproval.
+interface AnyPreapproval where
+  viewtype PreapprovalView

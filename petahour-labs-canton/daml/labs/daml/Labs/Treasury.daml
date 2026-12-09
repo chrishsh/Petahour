@@ -1,0 +1,51 @@
+-- | Labs treasury (BUILD_SPEC b.10). Port of the Solidity `LabsTreasury` constants.
+--
+-- There is no separate treasury contract logic here: treasury operations (fee income,
+-- co-investment, the Petahour licence) are pool operations over `TreasuryLedger`
+-- (Labs.Pool.*, b.9.6), which keeps the licence path inside the single-writer batch. The
+-- licence is paid only to the pool's `petahour` party, and Petahour holds no Labs role
+-- (parity with `test_feesCreateNoRoleBetweenTheEntities`).
+--
+-- This module holds the constructor caps of the EVM contracts and the validation that
+-- `OpsAction.CreatePool` runs before it creates a pool, in the order of the spec:
+--   origination > 500 bps or curator > 5000 bps   -> labs/InvalidFee
+--   seniorYield == 0 or > 10000 bps               -> labs/InvalidYield
+--   licence > 100 bps                             -> labs/InvalidLicence
+-- (Solidity: IsolatedLendingMarket / ComputeCreditVault / LabsTreasury constructors.)
+module Labs.Treasury
+  ( maxOriginationFeeBps
+  , maxCuratorFeeBps
+  , maxLicenceBps
+  , bpsDenominator
+  , validateFeeParams
+  ) where
+
+import Labs.Errors
+
+-- | `IsolatedLendingMarket.MAX_ORIGINATION_BPS`.
+maxOriginationFeeBps : Int
+maxOriginationFeeBps = 500
+
+-- | `ComputeCreditVault.MAX_CURATOR_FEE_BPS`.
+maxCuratorFeeBps : Int
+maxCuratorFeeBps = 5000
+
+-- | `LabsTreasury.MAX_LICENCE_BPS`.
+maxLicenceBps : Int
+maxLicenceBps = 100
+
+-- | 100% in basis points.
+bpsDenominator : Int
+bpsDenominator = 10000
+
+-- | Validate the economic fee parameters of a new pool (they are immutable afterwards,
+-- like Solidity immutables). Negative values are rejected with the same ids.
+validateFeeParams : Int -> Int -> Int -> Int -> Either Rejection ()
+validateFeeParams originationFeeBps curatorFeeBps seniorYieldBps licenceBps = do
+  rejectWhen (originationFeeBps < 0 || originationFeeBps > maxOriginationFeeBps
+              || curatorFeeBps < 0 || curatorFeeBps > maxCuratorFeeBps) "InvalidFee"
+    [("originationFeeBps", show originationFeeBps), ("curatorFeeBps", show curatorFeeBps)]
+  rejectWhen (seniorYieldBps <= 0 || seniorYieldBps > bpsDenominator) "InvalidYield"
+    [("seniorYieldBps", show seniorYieldBps)]
+  rejectWhen (licenceBps < 0 || licenceBps > maxLicenceBps) "InvalidLicence"
+    [("licenceBps", show licenceBps)]

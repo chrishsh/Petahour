@@ -1,0 +1,19 @@
+# Daml Script test package (BUILD_SPEC section c). Depends on every other package plus
+# daml-script. It contains test-only templates and is never uploaded to a ledger.
+# Run the tests from the LOCAL build copy:  cd ~/.cache/petahour-labs-canton/daml/test && ~/.dpm/bin/dpm test
+sdk-version: 3.7.5
+name: petahour-labs-test
+version: 0.1.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script
+data-dependencies:
+  - ../iface/.daml/dist/petahour-labs-iface-0.1.0.dar
+  - ../core-stub/.daml/dist/petahour-core-stub-0.1.0.dar
+  - ../mockcash/.daml/dist/petahour-labs-mockcash-0.1.0.dar
+  - ../labs/.daml/dist/petahour-labs-core-0.1.0.dar
+build-options:
+  - --ghc-option=-Wunused-binds
+  - --ghc-option=-Wunused-matches

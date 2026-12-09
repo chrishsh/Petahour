@@ -1,0 +1,136 @@
+-- | Liquidations (BUILD_SPEC b.12): flagged opportunities and pre-funded standing bids.
+--
+-- How a liquidation works on Canton.
+--   1. A MONITOR (`MonitorDelegation.Monitor_Flag`, Labs.Governance) re-checks a position
+--      ON THE LEDGER at a recent time: it fetches the pool ledger, the position and the
+--      oracle quote, and refuses with labs/PositionHealthy unless the position is NOT
+--      healthy. The result is a `LiquidationOpportunity` signed by labs-ops and visible to
+--      the registered liquidators. Liquidators never see the positions themselves (Canton
+--      privacy): the opportunity carries only what they need (debt, collateral, the
+--      price round), and a flag is verifiable because the ledger computed it. Two
+--      independent monitors may flag the same position; duplicates are harmless.
+--   2. A liquidator acts in one of two ways:
+--      * an `OpLiquidate` intent (with a cash allocation of `maxRepay`), filled by the
+--        next batch like any other intent; or
+--      * a STANDING BID (`StandingBid`): cash pre-committed to labs-ops for a while, with
+--        price limits. A priority liquidation batch fills bids without waiting for the
+--        liquidator to react (`ItemBidFill` items in Labs.Pool.Ledger). The Labs desk
+--        posts the backstop bid, filled last (bids are ordered by `createdAt`).
+--   3. The batch runs the pure Morpho liquidation (`Labs.Pool.Logic.liquidate`): repaid =
+--      ceil(ceil(seized x price) / incentive); when the collateral runs out with debt
+--      left, the remainder is BAD DEBT, written off the suppliers IN THE SAME transaction
+--      (the next waterfall already shows the loss: first loss absorbs it first).
+--
+-- Deviation (recorded in the handoff): the spec funds a bid with ONE locked holding spent
+-- through `UsdcxRules_SpendLocked`. That choice belongs to the mock registry; Labs core
+-- depends only on the CIP-56 interfaces (iface), so a bid is funded with a list of
+-- CIP-56 ALLOCATIONS instead (sender = liquidator, receiver = executor = labs-ops, each
+-- leg exactly `maxRepayPerFill`, `settleBefore` >= `expiresAt`). Each fill executes the
+-- first leg (the funds stay locked to labs-ops until then, exactly like the lock) and
+-- refunds the unused part; the bid is re-created with the remaining legs. After
+-- `expiresAt` the liquidator withdraws unused legs through the registry.
+module Labs.Liquidation
+  ( LiquidationOpportunity(..)
+  , Opportunity_Expire(..)
+  , StandingBid(..)
+  , StandingBid_Fill(..)
+  , StandingBid_Cancel(..)
+  , bidOrderRef
+  ) where
+
+import DA.List (unique)
+
+import Labs.Iface.Allocation (Allocation, Allocation_ExecuteTransfer(..))
+import Labs.Iface.Transfer (AnyPreapproval)
+import Labs.Iface.Types (metadataFromList)
+import Labs.Errors
+import Labs.Membership (LabsMember)
+import Labs.Pool.IntentOp (FillOutcome(..), outcomeOfPlan)
+import Labs.Pool.Logic (FillPlan(..))
+import Labs.Pool.Position (LoanPosition)
+import Labs.Receipts (receiptFromLot)
+import Labs.Types
+
+-- | A position the ledger found unhealthy at `flaggedAt` (created only by
+-- `Monitor_Flag`, which has labs-ops's authority). Observers: the monitor and the
+-- registered liquidators. All amounts are atoms (USD x 1e6; `collateralHours` in hours).
+template LiquidationOpportunity
+  with
+    ops : Party
+    monitor : Party
+    liquidators : [Party]
+    poolId : PoolId
+    borrower : Party
+    positionId : Text
+    positionCid : ContractId LoanPosition
+    debt : Numeric 0               -- ^ debt at flaggedAt (atoms)
+    collateralHours : Numeric 18   -- ^ pledged hours
+    maxBorrow : Numeric 0          -- ^ borrow limit at flaggedAt (atoms); < debt
+    flaggedAt : Time
+    quoteRoundId : Int             -- ^ the TCPI round the flag used
+  where
+    signatory ops
+    observer monitor, liquidators
+    ensure debt > maxBorrow
+
+    -- | The monitor retires the opportunity (position healthy again, or filled).
+    choice Opportunity_Expire : ()
+      controller monitor
+      do pure ()
+
+-- | A liquidator's standing bid on one pool: pre-funded cash plus price limits. Signed by
+-- the liquidator alone; labs-ops observes it so the batcher (readAs labs-ops) can fill it.
+-- The batch re-checks everything at fill time: pool, expiry, the liquidator's credential
+-- and freeze status, the funding legs, and the price limits.
+template StandingBid
+  with
+    liquidator : Party
+    ops : Party
+    poolId : PoolId
+    bidId : Text                               -- ^ deviation: the order key's tiebreak ("bid:" <> bidId)
+    allocationCids : [ContractId Allocation]   -- ^ deviation: the funding legs (see module header)
+    maxRepayPerFill : Decimal                  -- ^ USD; each funding leg is exactly this amount
+    maxPricePerHour : Decimal                  -- ^ USD per seized GPU-hour (repaid / seizedHours)
+    expiresAt : Time
+    createdAt : Time
+    credentialCid : ContractId LabsMember
+    receiptsTo : Party                         -- ^ owner of the seized receipts (must be the liquidator)
+    refundPreapproval : ContractId AnyPreapproval  -- ^ deviation: where the unused part of a leg is paid back
+  where
+    signatory liquidator
+    observer ops
+    -- receiptsTo == liquidator: a WarehouseReceipt needs its owner's authority, and the
+    -- fill has only the liquidator's (signatory) and labs-ops's (controller).
+    ensure receiptsTo == liquidator && maxRepayPerFill > 0.0 && maxPricePerHour > 0.0
+             && not (null allocationCids) && unique allocationCids && expiresAt > createdAt
+
+    -- | Fill the bid (called by the batch, controller ops, with `plan` computed by
+    -- Labs.Pool.Logic in the same transaction). The body has the liquidator's authority
+    -- (signatory), which together with labs-ops's executes the first funding leg and
+    -- creates the seized receipts for the liquidator. Payouts (the unused part of the
+    -- leg) are made by the batch from the pool's cash, like every other refund.
+    choice StandingBid_Fill : (Optional (ContractId StandingBid), FillOutcome)
+      with
+        plan : FillPlan
+        batchRef : Text
+      controller ops
+      do
+        case allocationCids of
+          [] -> labsFailM "AllocationMismatch" (categoryOf "AllocationMismatch") [("reason", "bidExhausted"), ("bidId", bidId)]
+          (leg :: rest) -> do
+            r <- exercise leg Allocation_ExecuteTransfer with
+              extraArgs = metadataFromList [("batchRef", batchRef), ("bidId", bidId)]
+            receipts <- forA plan.released \rel -> create (receiptFromLot ops receiptsTo rel.lot)
+            next <- if null rest then pure None else Some <$> create this with allocationCids = rest
+            pure (next, (outcomeOfPlan plan) with createdReceipts = receipts; cashInCids = r.receiverHoldingCids)
+
+    -- | The liquidator withdraws the bid. The funding legs stay locked to labs-ops until
+    -- their `settleBefore` (>= expiresAt); then the liquidator withdraws them through the
+    -- registry (the "lock expires at expiresAt" of the spec).
+    choice StandingBid_Cancel : ()
+      controller liquidator
+      do pure ()
+
+-- | The text part of a bid's batch order key: (ClsLiquidation, createdAt, "bid:" <> bidId).
+bidOrderRef : StandingBid -> Text
+bidOrderRef b = "bid:" <> b.bidId

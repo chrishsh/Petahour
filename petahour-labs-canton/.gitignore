@@ -1,0 +1,22 @@
+# Petahour Labs on Canton: files that are generated, never committed.
+
+# Generated output: DARs and manifest.json, Daml test summaries, coverage,
+# executed notebooks, docs-check report, sandbox pid/log/ports.
+build/
+
+# Daml build caches. Builds run outside Google Drive (see Makefile, LOCAL_BUILD),
+# but an IDE opened on daml/ can still create these in place.
+.daml/
+
+# Python caches
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Executed notebook copies (the committed notebook keeps its Tier A outputs)
+*.executed.ipynb
+.ipynb_checkpoints/
+
+# macOS Finder metadata
+.DS_Store

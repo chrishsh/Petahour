@@ -1,0 +1,141 @@
+-- Copyright (c) 2026 Petahour Labs. Demo code for a proof of concept.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | T-HARD (BUILD_SPEC c.2, b.9.12): the Hardened-mode rules on the ledger.
+--
+--   H1  collateral only counts while its receipt has not expired (valuedCollateral);
+--       in Parity an expired receipt still counts.                    (T-HARD-01)
+--   H2  a first-loss exit waits out a notice period (flNoticeSeconds, 7 d) from the
+--       intent's requestedAt (FirstLossNotice), and is locked for 7 d after an
+--       emergency print (FirstLossLocked). The intent itself serves the notice, so in
+--       Hardened mode a first-loss exit intent may live maxTtl + flNoticeSeconds.
+--                                                                      (T-HARD-02)
+--   H3  with payment dates set, a VOLUNTARY settle off those days is refused
+--       (SettleNotScheduled); the settles embedded in deposits are not. (T-HARD-03)
+--   H4  with minFirstLossBps set, a borrow that would leave first-loss below that
+--       share of the borrowed total is refused (FirstLossTooThin).    (T-HARD-04)
+--   H5  attestation freshness at mint: Test.Receipts (T-RCP-14).
+module Test.Hardened where
+
+import Daml.Script
+import DA.Time (addRelTime, days)
+
+import Labs.Liquidation (LiquidationOpportunity(..))
+import Labs.Pool.Config (PoolParams(..))
+import Labs.Pool.Intent (IntentOp(..), PoolIntent)
+import Labs.Types
+import Labs.Units (usdToAtoms)
+import Test.Escape (monitorOf, tryFlag)
+import Test.Setup
+
+-- | The c.0 pool in Hardened mode with a 7-day first-loss notice.
+hardParams : PoolParams
+hardParams = defaultParams with mode = Hardened; flNoticeSeconds = 604800
+
+-- | Senior 10,000, first loss `fl`, everything allocated; host1 mints 1,000 h expiring
+-- in `expirySecs` and borrower1 posts them as p1.
+bookWith : World -> Decimal -> Int -> Script ()
+bookWith w fl expirySecs = do
+  _ <- single w w.senior1 (OpSeniorDeposit 10000.0)
+  _ <- single w w.junior1 (OpFirstLossDeposit fl)
+  _ <- single w w.curator (OpCuratorAllocate (10000.0 + fl))
+  rc <- mintReceipt w w.host1 1000 expirySecs
+  rc' <- transferReceipt w rc w.host1 w.borrower1
+  _ <- single w w.borrower1 (OpPostCollateral "p1" [rc'])
+  pure ()
+
+-- | A first-loss exit intent whose deadline is `ttlDays` days out (Hardened allows
+-- maxTtl + flNoticeSeconds = 8 d).
+flExitIntent : World -> Party -> Text -> IntentOp -> Int -> Script (ContractId PoolIntent)
+flExitIntent w who intentId op ttlDays = do
+  s <- intentSpec w defaultPoolId who intentId op
+  expectOk ("intent " <> intentId) (tryIntent w s with deadline = addRelTime s.requestedAt (days ttlDays))
+
+-- | H1 scenario in `mode`: 1,000 h expiring in 6 d (P-1's 8 GPUs give 1,152 h of
+-- capacity over 6 d) back a 1,000 loan; after 6 d + 1 s
+-- (a fresh, unchanged print) the monitor tries to flag p1.
+expiredCollateralFlag : Mode -> Script (World, Either SubmitError (ContractId LiquidationOpportunity))
+expiredCollateralFlag mode = do
+  w <- setupWorld mode hardParams
+  bookWith w 2000.0 (6 * 86400)
+  _ <- single w w.borrower1 (OpBorrow "p1" 1000.0 5.0)
+  mcid <- monitorOf w
+  advance (6 * 86400 + 1)
+  _ <- publish w 3.68 False
+  now <- getTime
+  r <- tryFlag w mcid "p1" now
+  pure (w, r)
+
+-- | T-HARD-01: Hardened H1. The receipt behind p1 has expired: valued collateral is 0,
+-- so the monitor's flag stands (debt > maxBorrow = 0). The same book in Parity is
+-- PositionHealthy (the expired receipt still counts).
+t_hard_01_expiredCollateral : Script ()
+t_hard_01_expiredCollateral = script do
+  (w, r) <- expiredCollateralFlag Hardened
+  o <- expectOk "Hardened flag" (pure r)
+  Some opp <- queryContractId w.monitor o
+  assertAtoms "maxBorrow 0" 0.0 opp.maxBorrow 0.0
+  assertTrue "debt > 0" (opp.debt > 0.0)
+  (_, rp) <- expiredCollateralFlag Parity
+  _ <- expectLabsError "PositionHealthy" (pure rp)
+  pure ()
+
+-- | T-HARD-02: Hardened H2. junior1's withdrawal applied at once -> FirstLossNotice;
+-- after the 7-day notice (fresh print) it is filled. A second exit whose notice ends
+-- one day after an emergency print -> FirstLossLocked.
+t_hard_02_firstLossNoticeAndLock : Script ()
+t_hard_02_firstLossNoticeAndLock = script do
+  w <- setupWorld Hardened hardParams
+  _ <- single w w.senior1 (OpSeniorDeposit 10000.0)
+  _ <- single w w.junior1 (OpFirstLossDeposit 2000.0)
+  hs <- map fst <$> holdingsIn w defaultPoolId w.junior1 FirstLoss
+  exitI <- flExitIntent w w.junior1 "hard02a" (OpFirstLossWithdraw 100.0 hs) 8
+  _ <- expectLabsError "FirstLossNotice" (tryBatchIn w defaultPoolId Strict [exitI])
+  -- a 9-day intent is too long even in Hardened mode
+  s9 <- intentSpec w defaultPoolId w.junior1 "hard02x" (OpFirstLossWithdraw 1.0 hs)
+  _ <- expectLabsError "BadDeadline" (tryIntent w s9 with deadline = addRelTime s9.requestedAt (days 9))
+  advance 604800
+  _ <- publish w 3.68 False
+  r <- batch w Strict [exitI]
+  case r.outcomes of
+    [o] -> do
+      f <- filledOf o
+      assertAtoms "paid 100" (usdToAtoms 100.0) f.assetsOut 0.0
+    _ -> abort "one outcome"
+  -- the emergency lock
+  hs' <- map fst <$> holdingsIn w defaultPoolId w.junior1 FirstLoss
+  lockI <- flExitIntent w w.junior1 "hard02b" (OpFirstLossWithdraw 100.0 hs') 8
+  advance (6 * 86400)
+  _ <- publish w 3.68 True
+  advance 86400
+  _ <- expectLabsError "FirstLossLocked" (tryBatchIn w defaultPoolId Strict [lockI])
+  pure ()
+
+-- | T-HARD-03: Hardened H3. Payment dates are start + 10 d and start + 20 d: a
+-- voluntary OpSettle today is SettleNotScheduled, while a deposit (whose settle is
+-- embedded) is filled. On a payment date the voluntary settle passes.
+t_hard_03_settleNotScheduled : Script ()
+t_hard_03_settleNotScheduled = script do
+  let payDays = [atOffset (10 * 86400), atOffset (20 * 86400)]
+  w <- setupWorld Hardened (hardParams with paymentDates = payDays)
+  _ <- single w w.senior1 (OpSeniorDeposit 1000.0)
+  settleI <- submitIntent w w.anyone "hard03a" OpSettle
+  _ <- expectLabsError "SettleNotScheduled" (tryBatchIn w defaultPoolId Strict [settleI])
+  _ <- single w w.senior2 (OpSeniorDeposit 500.0)
+  setTime (atOffset (10 * 86400 + 3600))
+  now <- getTime
+  _ <- single w w.anyone OpSettle
+  (_, l) <- ledgerOf w defaultPoolId
+  assertEqual "settled on the payment date" now l.vault.lastSettled
+
+-- | T-HARD-04: Hardened H4 with minFirstLossBps 1300. First loss 100: a 1,000 borrow
+-- would leave first loss at 1% of the borrowed total -> FirstLossTooThin; a 500 borrow
+-- (100 >= 13% of 500 = 65) passes.
+t_hard_04_firstLossTooThin : Script ()
+t_hard_04_firstLossTooThin = script do
+  w <- setupWorld Hardened (hardParams with minFirstLossBps = Some 1300)
+  bookWith w 100.0 (30 * 86400)
+  big <- submitIntent w w.borrower1 "hard04a" (OpBorrow "p1" 1000.0 5.0)
+  expectLabsErrorMeta "FirstLossTooThin" [("minBps", "1300")] (tryBatchIn w defaultPoolId Strict [big])
+  f <- single w w.borrower1 (OpBorrow "p1" 500.0 5.0)
+  assertAtoms "fee 2.50" (usdToAtoms 2.5) f.fee 0.0

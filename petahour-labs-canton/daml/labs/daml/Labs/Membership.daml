@@ -1,0 +1,298 @@
+-- | KYC membership of Petahour Labs (BUILD_SPEC b.6). KYC is MANDATORY (fixes edge 12 of
+-- the EVM PoC, where the member registry could be left empty).
+--
+-- The flow, and the Canton/Daml concept behind each step:
+--   1. A screening provider (mock KYC, `kyc-provider`) publishes a `ScreeningResult` for a
+--      subject. It carries no personal data: only a 16-hex case reference (a SHA-256
+--      prefix), the decision, the investor class, the ISO country code and flags.
+--      Canton concept: *signatory* = who vouches for the data. Only the provider signs it,
+--      so nobody else (not even Labs) can fabricate a CLEAR result.
+--   2. `labs-compliance` delegates day-to-day issuance to `labs-kyc-officer` through a
+--      `ComplianceDelegation`. In production `labs-compliance` is a decentralized 2-of-3
+--      party that cannot act alone; the delegation is the *only* door through which a
+--      credential can be issued, and its choices encode the policy (CLEAR only,
+--      institutional only, Taiwan only after legal review).
+--      Canton concept: *delegation* = a contract signed by A whose choice is controlled
+--      by B; when B exercises it, the body runs with A's authority as well.
+--   3. The officer turns a CLEAR result into a `LabsMember` credential. The result is
+--      consumed (single use), so one screening can never back two credentials.
+--   4. Compliance keeps exactly ONE active `FreezeList` (archive-and-replace). Freezing is
+--      immediate (officer alone); unfreezing needs a threshold of governance approvals.
+--   5. Every Labs action that moves value (deposit, borrow, post, withdraw, liquidate,
+--      receipt mint and transfer) checks `eligibleAt` against the credential AND the
+--      freeze list at the action's time.
+--
+-- Trust anchor (deviation D-2 in the handoff): a credential is only as good as its
+-- signatory. Anyone can allocate a party called "compliance" and sign a `LabsMember` or
+-- a `FreezeList` naming `labs-ops` as an observer. The eligibility check therefore takes
+-- the EXPECTED compliance party from an ops-signed contract (the `IssuerDelegation`, the
+-- receipt itself, later the pool config) and rejects credentials or freeze lists signed by
+-- anyone else.
+--
+-- A Petahour-core credential (a different template, signed by the Petahour registry) can
+-- never satisfy Labs eligibility: `fetch` of a `ContractId LabsMember` checks the template.
+module Labs.Membership
+  ( ScreeningResult(..)
+  , ScreeningResult_Consume(..)
+  , LabsMember(..)
+  , FreezeList(..)
+  , ComplianceDelegation(..)
+  , Compliance_Issue(..)
+  , Compliance_Renew(..)
+  , Compliance_Freeze(..)
+  , Compliance_Unfreeze(..)
+  , institutionalClass
+  , twLegalReviewFlag
+  , isCaseRef
+  , eligibleAt
+  , eligibilityProblem
+  , requireEligibleAt
+  , requireEligibleNow
+  ) where
+
+import DA.Action (when, unless)
+import DA.List (unique)
+import qualified DA.Set as Set
+import qualified DA.Text as T
+import DA.Time (isLedgerTimeLE)
+
+import Labs.Errors
+import Labs.Time (microsOf)
+import Labs.Types
+
+-- | The only investor class Labs admits.
+institutionalClass : Text
+institutionalClass = "institutional"
+
+-- | Flag that a Taiwanese subject must carry (TW VASA legal review completed).
+twLegalReviewFlag : Text
+twLegalReviewFlag = "LEGAL-REVIEW:TW-VASA"
+
+-- | A case reference is exactly 16 lowercase hex characters (`sha256(name|party)[:16]`),
+-- so no personal data can be smuggled into the ledger through this field.
+isCaseRef : Text -> Bool
+isCaseRef t = T.length t == 16 && all isLowerHex (T.explode t)
+  where isLowerHex c = (c >= "0" && c <= "9") || (c >= "a" && c <= "f")
+
+-- ---------------------------------------------------------------------------------------
+-- Screening result (provider-signed)
+-- ---------------------------------------------------------------------------------------
+
+-- | The provider's verdict on one subject. Observed by compliance only (privacy: the
+-- subject and other members never see other people's screenings).
+template ScreeningResult
+  with
+    provider : Party
+    compliance : Party
+    subject : Party
+    caseRef : Text                 -- ^ 16 hex, no PII
+    decision : ScreeningDecision
+    investorClass : Text           -- ^ "institutional" or "retail"
+    country : Text                 -- ^ ISO 3166-1 alpha-2
+    flags : [Text]
+    screenedAt : Time
+  where
+    signatory provider
+    observer compliance
+    ensure isCaseRef caseRef && T.length country == 2
+
+    -- | Single use: compliance consumes the result when it issues a credential. A consuming
+    -- choice archives the contract on exercise, and only its controller (compliance) has
+    -- to authorise that; the provider authorised it in advance by signing a contract that
+    -- has this choice.
+    choice ScreeningResult_Consume : ScreeningResult
+      controller compliance
+      do pure this
+
+-- ---------------------------------------------------------------------------------------
+-- Credential and freeze list (compliance-signed)
+-- ---------------------------------------------------------------------------------------
+
+-- | A Labs member credential. `member` and `ops` observe it: the member can present it,
+-- and Labs code running as ops can check it.
+template LabsMember
+  with
+    compliance : Party
+    ops : Party
+    member : Party
+    tier : MemberTier
+    caseRef : Text
+    kycExpiry : Time
+    flags : [Text]
+    version : Int
+  where
+    signatory compliance
+    observer member, ops
+    ensure isCaseRef caseRef && version >= 1
+
+-- | The set of frozen parties. Exactly one active instance per compliance party: it is
+-- only ever replaced by `Compliance_Freeze` / `Compliance_Unfreeze`, which archive the old
+-- one, so a stale `freezeCid` fails with "contract not active" instead of hiding a freeze.
+template FreezeList
+  with
+    compliance : Party
+    ops : Party
+    frozen : Set.Set Party
+    version : Int
+  where
+    signatory compliance
+    observer ops
+
+-- ---------------------------------------------------------------------------------------
+-- Compliance delegation
+-- ---------------------------------------------------------------------------------------
+
+-- | `labs-compliance` delegates issuance, renewal and freezing to `officer`. Unfreezing
+-- needs `threshold` approvals from `members` (the 2-of-3 governance members).
+--
+-- `provider` (deviation D-2) pins the screening provider whose results are accepted, so
+-- a compromised officer cannot issue a credential against a self-made "CLEAR" result.
+template ComplianceDelegation
+  with
+    compliance : Party
+    officer : Party
+    ops : Party
+    provider : Party
+    members : [Party]
+    threshold : Int
+  where
+    signatory compliance
+    observer officer
+    ensure threshold >= 1 && threshold <= length members && unique members
+
+    -- | Turn a CLEAR, institutional screening into a credential. Check order:
+    --   decision /= Clear                      -> labs/ScreeningNotClear
+    --   investorClass /= "institutional"       -> labs/InstitutionalOnly
+    --   country "TW" without the review flag   -> labs/ScreeningNotClear
+    -- The flags are copied into the credential; the screening is consumed (single use).
+    nonconsuming choice Compliance_Issue : ContractId LabsMember
+      with
+        screeningCid : ContractId ScreeningResult
+        tier : MemberTier
+        kycExpiry : Time
+      controller officer
+      do
+        s <- fetch screeningCid
+        labsRequire (s.provider == provider && s.compliance == compliance) "ScreeningNotClear" failedPrecondition
+          [("reason", "untrustedProvider"), ("caseRef", s.caseRef)]
+        labsRequire (s.decision == Clear) "ScreeningNotClear" failedPrecondition
+          [("reason", "decision"), ("decision", show s.decision), ("caseRef", s.caseRef)]
+        labsRequire (s.investorClass == institutionalClass) "InstitutionalOnly" failedPrecondition
+          [("investorClass", s.investorClass), ("caseRef", s.caseRef)]
+        when (s.country == "TW") $
+          labsRequire (twLegalReviewFlag `elem` s.flags) "ScreeningNotClear" failedPrecondition
+            [("reason", "twLegalReview"), ("country", s.country), ("caseRef", s.caseRef)]
+        _ <- exercise screeningCid ScreeningResult_Consume
+        create LabsMember with
+          compliance
+          ops
+          member = s.subject
+          tier
+          caseRef = s.caseRef
+          kycExpiry
+          flags = s.flags
+          version = 1
+
+    -- | Extend a credential's KYC expiry (re-screening done off-ledger by the provider).
+    nonconsuming choice Compliance_Renew : ContractId LabsMember
+      with
+        credentialCid : ContractId LabsMember
+        kycExpiry : Time
+      controller officer
+      do
+        c <- fetch credentialCid
+        labsRequire (c.compliance == compliance && c.ops == ops) "NotEligible" failedPrecondition
+          [("who", partyToText c.member), ("reason", "foreignCredential")]
+        archive credentialCid
+        create c with kycExpiry; version = c.version + 1
+
+    -- | Freeze a party immediately (the officer acts alone: freezing is the safe direction).
+    -- Freezing an already frozen party fails with labs/FrozenParty.
+    nonconsuming choice Compliance_Freeze : ContractId FreezeList
+      with
+        freezeCid : ContractId FreezeList
+        party : Party
+      controller officer
+      do
+        fl <- fetchOwnFreezeList compliance ops freezeCid
+        when (Set.member party fl.frozen) $
+          labsFailM "FrozenParty" failedPrecondition [("who", partyToText party), ("frozen", "true")]
+        archive freezeCid
+        create fl with frozen = Set.insert party fl.frozen; version = fl.version + 1
+
+    -- | Unfreeze needs `threshold` distinct approvals from `members`. PoC: the approving
+    -- members co-submit (they are controllers, so the ledger checks their authority);
+    -- production would use a `ComplianceVote` mirroring `OpsVote`.
+    -- Too few approvals -> labs/VoteThreshold; party not frozen -> labs/FrozenParty.
+    nonconsuming choice Compliance_Unfreeze : ContractId FreezeList
+      with
+        freezeCid : ContractId FreezeList
+        party : Party
+        approvals : [Party]
+      controller officer :: approvals
+      do
+        let valid = Set.toList (Set.fromList (filter (`elem` members) approvals))
+        labsRequire (length valid >= threshold) "VoteThreshold" failedPrecondition
+          [("approvals", show (length valid)), ("threshold", show threshold)]
+        fl <- fetchOwnFreezeList compliance ops freezeCid
+        unless (Set.member party fl.frozen) $
+          labsFailM "FrozenParty" failedPrecondition [("who", partyToText party), ("frozen", "false")]
+        archive freezeCid
+        create fl with frozen = Set.delete party fl.frozen; version = fl.version + 1
+
+-- | Fetch a freeze list and check that it belongs to this compliance party and ops.
+fetchOwnFreezeList : Party -> Party -> ContractId FreezeList -> Update FreezeList
+fetchOwnFreezeList compliance ops cid = do
+  fl <- fetch cid
+  labsRequire (fl.compliance == compliance && fl.ops == ops) "NotEligible" failedPrecondition
+    [("reason", "foreignFreezeList")]
+  pure fl
+
+-- ---------------------------------------------------------------------------------------
+-- Eligibility
+-- ---------------------------------------------------------------------------------------
+
+-- | BUILD_SPEC b.6: `cred.member == p && t <= cred.kycExpiry && p not frozen`.
+-- Mirrors Solidity `tier != None && !frozen && kycExpiry >= now`.
+eligibleAt : LabsMember -> FreezeList -> Party -> Time -> Bool
+eligibleAt cred freeze p t =
+  cred.member == p && t <= cred.kycExpiry && not (Set.member p freeze.frozen)
+
+-- | Why `p` is not eligible at `t` under the trusted `ops` / `compliance` pair, or `None`.
+-- The anchor checks come first: a credential or freeze list signed by any other
+-- compliance party (or for another ops) is treated as no credential at all.
+eligibilityProblem : Party -> Party -> LabsMember -> FreezeList -> Party -> Time -> Optional Text
+eligibilityProblem ops compliance cred freeze p t
+  | cred.compliance /= compliance || cred.ops /= ops = Some "untrustedCredential"
+  | freeze.compliance /= compliance || freeze.ops /= ops = Some "untrustedFreezeList"
+  | cred.member /= p = Some "credentialOfAnotherParty"
+  | Set.member p freeze.frozen = Some "frozen"
+  | t > cred.kycExpiry = Some "kycExpired"
+  | otherwise = None
+
+-- | Fetch the credential and freeze list and require eligibility of `who` at the explicit
+-- time `t` (a mint or batch time). Fails with labs/NotEligible (meta who, reason).
+requireEligibleAt : Party -> Party -> Party -> ContractId LabsMember -> ContractId FreezeList -> Time -> Update ()
+requireEligibleAt ops compliance who credentialCid freezeCid t = do
+  cred <- fetch credentialCid
+  freeze <- fetch freezeCid
+  case eligibilityProblem ops compliance cred freeze who t of
+    None -> pure ()
+    Some reason -> labsFailM "NotEligible" failedPrecondition
+      [("who", partyToText who), ("reason", reason), ("at", show (microsOf t))]
+
+-- | The same check at LEDGER time, for choices that carry no explicit time (a receipt
+-- transfer). The expiry test is the ledger-time predicate `isLedgerTimeLE kycExpiry`:
+-- Canton records the constraint "ledger time <= kycExpiry" instead of reading the clock.
+requireEligibleNow : Party -> Party -> Party -> ContractId LabsMember -> ContractId FreezeList -> Update ()
+requireEligibleNow ops compliance who credentialCid freezeCid = do
+  cred <- fetch credentialCid
+  freeze <- fetch freezeCid
+  -- Evaluate the time-independent part with t = kycExpiry (never "expired" there) ...
+  case eligibilityProblem ops compliance cred freeze who cred.kycExpiry of
+    Some reason -> labsFailM "NotEligible" failedPrecondition [("who", partyToText who), ("reason", reason)]
+    None -> do
+      -- ... then the expiry against ledger time.
+      notExpired <- isLedgerTimeLE cred.kycExpiry
+      labsRequire notExpired "NotEligible" failedPrecondition
+        [("who", partyToText who), ("reason", "kycExpired")]

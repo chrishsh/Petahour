@@ -1,0 +1,453 @@
+-- | A pure-state harness for the pool kernel (`Labs.Pool.Logic`), used by the pure-logic
+-- parts of Test.Lending, Test.Fees, Test.FirstLoss and Test.Invariants.
+--
+-- What it is: a tiny "chain" with no ledger. `Sim` holds the pool state, each borrower's
+-- position, everybody's tranche balances (what the `TrancheHolding` contracts would hold)
+-- and a cash wallet per party, plus the clock and the latest TCPI print. `act` runs one
+-- operation through `Labs.Pool.Logic.step` exactly as the batch would (same context,
+-- same invariants) and applies the returned `FillPlan` to the balances.
+--
+-- Why: the Solidity Foundry tests are mostly arithmetic on one market and one vault.
+-- Running them on pure state checks the port atom for atom (the pinned values of
+-- BUILD_SPEC h) without the cost of a ledger round trip per step. The ledger-level halves
+-- (authorization, disclosure, allocations, receipts as contracts) belong to the ledger
+-- tests of the pool stage.
+--
+-- The quote follows `Labs.Oracle.quotePure`: no print -> BadPrice, age > 172,800 s ->
+-- StalePrice, price36 = answerAtoms x 8400 x 10^12 (T-ORA-07 pins the same formula).
+module Test.PoolPure where
+
+import Daml.Script
+import DA.Action (unless)
+import DA.Foldable (forA_)
+import DA.Optional (fromOptional)
+import DA.Time (addRelTime, seconds)
+
+import Labs.Errors
+import Labs.Math
+import Labs.Oracle (Quote(..))
+import Labs.Pool.Config
+import Labs.Pool.Logic
+import Labs.Pool.State
+import Labs.Receipts (PledgedLot(..))
+import Labs.Time (toSeconds)
+import Labs.Types
+import Labs.Units (answerToAtoms, atomsToAnswer, atomsToUsd, usdToAtoms)
+import Test.Setup (start)
+
+-- ---------------------------------------------------------------------------------------
+-- Cast and units
+-- ---------------------------------------------------------------------------------------
+
+-- | The parties of the pure tests (allocated on the IDE ledger only to get `Party` values).
+data Cast = Cast with
+    senior1 : Party
+    senior2 : Party
+    junior1 : Party
+    borrower1 : Party
+    liquidator : Party
+    curator : Party
+    treasury : Party
+    petahour : Party
+    outsider : Party
+    anyone : Party
+    newcomer : Party
+  deriving (Eq, Show)
+
+-- | Allocate the cast. `dpm test` runs every script on a fresh IDE ledger, so the hints
+-- never clash.
+allocateCast : Script Cast
+allocateCast = do
+  senior1 <- allocateParty "senior1"
+  senior2 <- allocateParty "senior2"
+  junior1 <- allocateParty "junior1"
+  borrower1 <- allocateParty "borrower1"
+  liquidator <- allocateParty "liquidator"
+  curator <- allocateParty "curator"
+  treasury <- allocateParty "labsTreasury"
+  petahour <- allocateParty "petahour"
+  outsider <- allocateParty "outsider"
+  anyone <- allocateParty "anyone"
+  newcomer <- allocateParty "newcomer"
+  pure Cast with ..
+
+-- | USD to atoms (1e-6).
+usd : Decimal -> Atom
+usd = usdToAtoms
+
+-- | Whole GPU-hours to hour atoms (1e18 per hour).
+hoursA : Int -> Atom
+hoursA n = intToAtom n * 1000000000000000000.0
+
+-- | One day in seconds.
+day : Int
+day = 86400
+
+-- | `start + n` seconds.
+at : Int -> Time
+at n = addRelTime start (seconds n)
+
+-- ---------------------------------------------------------------------------------------
+-- The simulated pool
+-- ---------------------------------------------------------------------------------------
+
+-- | The latest TCPI print the quote is built from.
+data Print = Print with
+    answer : Numeric 8
+    asOf : Time
+    emergency : Bool
+  deriving (Eq, Show)
+
+data Sim = Sim with
+    cast : Cast
+    params : PoolParams
+    now : Time
+    state : PoolState
+    positions : [(Party, PositionState)]
+    senior : [(Party, Atom)]                -- ^ senior share atoms per owner
+    firstLoss : [((Party, Int), Atom)]      -- ^ FL share atoms per (owner, generation)
+    wallet : [(Party, Atom)]                -- ^ net cash received (payouts - payments)
+    lastPrint : Optional Print
+    frozen : [Party]                        -- ^ not eligible (frozen or no credential)
+    requestedAtLag : Int                    -- ^ requestedAt = now - lag (Hardened H2 notice)
+    haircutBps : Int                        -- ^ the oracle haircut (8,400; 10,000 for T-INV)
+  deriving (Eq, Show)
+
+-- | The b.9.2 default pool (Parity), maturity start + 2,000 days (= the Python default).
+defaultParams : PoolParams
+defaultParams = defaultPoolParams "B200" (at (2000 * day))
+
+-- | A fresh pool at `start` with TCPI 3.68 printed at `start`; `outsider` is not eligible.
+newSim : Cast -> PoolParams -> Sim
+newSim cast params = Sim with
+  cast
+  params
+  now = start
+  state = newPoolState start
+  positions = []
+  senior = []
+  firstLoss = []
+  wallet = []
+  lastPrint = Some (Print 3.68 start False)
+  frozen = [cast.outsider]
+  requestedAtLag = 0
+  haircutBps = 8400
+
+-- | Set the clock to `start + n` seconds.
+warpTo : Int -> Sim -> Sim
+warpTo n sim = sim with now = at n
+
+-- | Move the clock forward by `n` seconds.
+warp : Int -> Sim -> Sim
+warp n sim = sim with now = addRelTime sim.now (seconds n)
+
+-- | Publish a TCPI print at the current time.
+publish : Numeric 8 -> Bool -> Sim -> Sim
+publish answer emergency sim = sim with lastPrint = Some (Print answer sim.now emergency)
+
+-- | The quote at the current time (mirrors `quotePure`; maxStaleness 2 days, the
+-- simulation's haircut).
+quoteOf : Sim -> Either Rejection Quote
+quoteOf sim = case sim.lastPrint of
+  None -> reject "BadPrice" [("reason", "noPrint")]
+  Some pr
+    | pr.answer <= 0.0 -> reject "BadPrice" [("answer", show pr.answer)]
+    | otherwise ->
+        let age = max 0 (toSeconds sim.now - toSeconds pr.asOf)
+        in if age > 2 * day
+             then reject "StalePrice" [("age", show age), ("maxStaleness", show (2 * day))]
+             else Right (quoteFromAnswer sim.haircutBps pr.answer pr.asOf pr.emergency)
+
+-- | A quote for a TCPI answer at a haircut (as `Labs.Oracle.mkQuote`: price36 = answer
+-- atoms x haircutBps x 10^12). `pricePerHour` is informational (the kernel reads price36);
+-- it is rounded down to 1e-6 here so that huge test prices cannot overflow an Int.
+quoteFromAnswer : Int -> Numeric 8 -> Time -> Bool -> Quote
+quoteFromAnswer bps answer asOf emergency =
+  let a = answerToAtoms answer
+      b = intToAtom bps
+  in Quote with
+       answer
+       asOf
+       roundId = 1
+       emergency
+       pricePerHour = atomsToUsd (floorDiv (a * b) 1000000.0)
+       price36 = a * b * 1000000000000.0
+
+-- | The kernel context for `who` at the current time.
+ctxFor : Sim -> Optional Party -> StepCtx
+ctxFor sim who = StepCtx with
+  params = sim.params
+  now = sim.now
+  requester = who
+  requesterEligible = case who of
+    Some p -> p `notElem` sim.frozen
+    None -> False
+  requestedAt = addRelTime sim.now (seconds (negate sim.requestedAtLag))
+  quote = quoteOf sim
+  curator = sim.cast.curator
+  treasury = sim.cast.treasury
+
+lookupOr : Eq k => v -> k -> [(k, v)] -> v
+lookupOr d k kvs = fromOptional d (lookup k kvs)
+
+setKey : Eq k => k -> v -> [(k, v)] -> [(k, v)]
+setKey k v kvs = (k, v) :: filter (\(k', _) -> k' /= k) kvs
+
+addKey : Eq k => k -> Atom -> [(k, Atom)] -> [(k, Atom)]
+addKey k x kvs = setKey k (lookupOr 0.0 k kvs + x) kvs
+
+-- | A party's position (empty on first touch).
+positionOf : Sim -> Party -> PositionState
+positionOf sim who = lookupOr emptyPosition who sim.positions
+
+-- | Senior share atoms of `who`.
+seniorShares : Sim -> Party -> Atom
+seniorShares sim who = lookupOr 0.0 who sim.senior
+
+-- | First-loss share atoms of `who` in the current generation.
+flShares : Sim -> Party -> Atom
+flShares sim who = lookupOr 0.0 (who, sim.state.vault.flGeneration) sim.firstLoss
+
+-- | Net cash `who` has received.
+walletOf : Sim -> Party -> Atom
+walletOf sim who = lookupOr 0.0 who sim.wallet
+
+-- | All of `who`'s senior holdings, as one listed holding (or none).
+seniorHoldings : Sim -> Party -> [HoldingIn]
+seniorHoldings sim who =
+  let b = seniorShares sim who in [ HoldingIn who Senior 0 b | b > 0.0 ]
+
+-- | All of `who`'s current-generation first-loss holdings.
+flHoldings : Sim -> Party -> [HoldingIn]
+flHoldings sim who =
+  let g = sim.state.vault.flGeneration
+      b = flShares sim who
+  in [ HoldingIn who FirstLoss g b | b > 0.0 ]
+
+-- | Run `op` for requester `who` against the position of `owner` (the requester's own,
+-- or the borrower's for a liquidation) and apply the plan to the balances.
+actOn : Sim -> Optional Party -> Party -> PureOp -> Either Rejection (Sim, FillPlan)
+actOn sim who owner op = do
+  let ctx = ctxFor sim who
+  (s1, pos1, plan) <- step ctx sim.state (positionOf sim owner) op
+  let req = fromOptional sim.cast.anyone who
+      gen0 = sim.state.vault.flGeneration
+      -- tranche balances
+      senior1 = case op of
+        PSeniorDeposit {} -> addKey req plan.sharesMinted sim.senior
+        PSeniorWithdraw {} -> setKey req plan.shareChange sim.senior
+        PSeniorRedeem {} -> setKey req plan.shareChange sim.senior
+        _ -> sim.senior
+      fl1 = case op of
+        PFirstLossDeposit {} -> addKey (req, plan.mintGeneration) plan.sharesMinted sim.firstLoss
+        PTreasuryCoInvest {} -> addKey (req, plan.mintGeneration) plan.sharesMinted sim.firstLoss
+        PFirstLossWithdraw {} -> setKey (req, gen0) plan.shareChange sim.firstLoss
+        PFirstLossRedeem {} -> setKey (req, gen0) plan.shareChange sim.firstLoss
+        PTreasuryRedeemFirstLoss {} -> setKey (req, gen0) plan.shareChange sim.firstLoss
+        PBurnStale hs -> filter (\((o, g), _) -> not (any (\h -> h.owner == o && h.generation == g) hs)) sim.firstLoss
+        _ -> sim.firstLoss
+      -- cash: what the requester paid in (net of refunds) and received; Petahour's licence
+      w1 = addKey req (plan.payout - (plan.assetsIn - plan.refund)) sim.wallet
+      w2 = if plan.licencePaid > 0.0 then addKey sim.cast.petahour plan.licencePaid w1 else w1
+      -- the treasury book's own movements are in `state.treasury`, not in the wallet
+      w3 = case op of
+        PTreasuryFund {} -> addKey req plan.assetsIn w1
+        PTreasuryCoInvest {} -> addKey req plan.assetsIn w2
+        PPayLicence -> addKey sim.cast.petahour plan.licencePaid sim.wallet
+        _ -> w2
+  let sim' = sim with state = s1; positions = setKey owner pos1 sim.positions; senior = senior1; firstLoss = fl1; wallet = w3
+  pure (sim', plan)
+
+-- | Run `op` for `who` on `who`'s own position.
+act : Sim -> Party -> PureOp -> Either Rejection (Sim, FillPlan)
+act sim who op = actOn sim (Some who) who op
+
+-- | A housekeeping item (no requester).
+hk : Sim -> PureOp -> Either Rejection (Sim, FillPlan)
+hk sim op = actOn sim None sim.cast.anyone op
+
+-- ---------------------------------------------------------------------------------------
+-- Common operations (amounts in whole USD / hours for readability)
+-- ---------------------------------------------------------------------------------------
+
+seniorDeposit : Party -> Decimal -> Sim -> Either Rejection (Sim, FillPlan)
+seniorDeposit who a sim = act sim who (PSeniorDeposit (usd a))
+
+seniorWithdraw : Party -> Decimal -> Sim -> Either Rejection (Sim, FillPlan)
+seniorWithdraw who a sim = act sim who (PSeniorWithdraw (usd a) (seniorHoldings sim who))
+
+seniorRedeemAll : Party -> Sim -> Either Rejection (Sim, FillPlan)
+seniorRedeemAll who sim = act sim who (PSeniorRedeem (seniorShares sim who) (seniorHoldings sim who))
+
+flDeposit : Party -> Decimal -> Sim -> Either Rejection (Sim, FillPlan)
+flDeposit who a sim = act sim who (PFirstLossDeposit (usd a))
+
+flWithdraw : Party -> Decimal -> Sim -> Either Rejection (Sim, FillPlan)
+flWithdraw who a sim = act sim who (PFirstLossWithdraw (usd a) (flHoldings sim who))
+
+flRedeemAll : Party -> Sim -> Either Rejection (Sim, FillPlan)
+flRedeemAll who sim = act sim who (PFirstLossRedeem (flShares sim who) (flHoldings sim who))
+
+allocate : Decimal -> Sim -> Either Rejection (Sim, FillPlan)
+allocate a sim = act sim sim.cast.curator (PCuratorAllocate (usd a))
+
+-- | A lot of `n` GPU-hours of the pool's SKU expiring at `expiry` (demo provenance).
+lotFor : Sim -> Text -> Int -> Time -> PledgedLot
+lotFor sim rid n expiry = PledgedLot with
+  receiptId = rid
+  passportId = "P-1"
+  sku = sim.params.sku
+  hours = intToNumeric n
+  expiry
+  bailmentHash = "demo-bailment"
+  custodian = sim.cast.curator
+  compliance = sim.cast.curator
+
+postHours : Party -> Int -> Time -> Sim -> Either Rejection (Sim, FillPlan)
+postHours who n expiry sim =
+  act sim who (PPostCollateral [ReceiptIn who (lotFor sim ("R-" <> show n) n expiry)])
+
+borrow : Party -> Decimal -> Sim -> Either Rejection (Sim, FillPlan)
+borrow who a sim = act sim who (PBorrow (usd a) None)
+
+borrowAtoms : Party -> Atom -> Sim -> Either Rejection (Sim, FillPlan)
+borrowAtoms who a sim = act sim who (PBorrow a None)
+
+-- | Repay the full current debt (Solidity `_repayAll`: mint the debt, repay it).
+repayAll : Party -> Sim -> Either Rejection (Sim, FillPlan)
+repayAll who sim =
+  act sim who (PRepay (debtOf sim.params (accrue sim.params sim.now sim.state.market) (positionOf sim who) sim.now))
+
+settleNow : Sim -> Either Rejection (Sim, FillPlan)
+settleNow sim = hk sim PSettle
+
+-- ---------------------------------------------------------------------------------------
+-- Views
+-- ---------------------------------------------------------------------------------------
+
+wf : Sim -> Waterfall
+wf sim = waterfall sim.params sim.state sim.now
+
+seniorValue : Sim -> Party -> Atom
+seniorValue sim who = seniorValueOf sim.params sim.state sim.now (seniorShares sim who)
+
+flValue : Sim -> Party -> Atom
+flValue sim who = firstLossValueOf sim.params sim.state sim.now (flShares sim who)
+
+curatorVal : Sim -> Atom
+curatorVal sim = curatorValue sim.params sim.state sim.now
+
+-- | `vault.totalAssets()` (the senior tranche) and `vault.firstLossClaim()`.
+totalAssets : Sim -> Atom
+totalAssets sim = (wf sim).senior
+
+firstLossClaim : Sim -> Atom
+firstLossClaim sim = (wf sim).firstLoss
+
+debt : Sim -> Party -> Atom
+debt sim who = debtOf sim.params sim.state.market (positionOf sim who) sim.now
+
+due : Sim -> Atom
+due sim = licenceDue sim.params sim.state.market sim.state.treasury sim.now
+
+-- ---------------------------------------------------------------------------------------
+-- Script glue
+-- ---------------------------------------------------------------------------------------
+
+-- | Expect success; abort with the rejection otherwise.
+ok : Text -> Either Rejection (Sim, FillPlan) -> Script (Sim, FillPlan)
+ok label r = case r of
+  Right x -> pure x
+  Left rej -> abort (label <> ": expected success, got " <> rej.errorId <> " " <> show rej.meta)
+
+-- | Expect success, keep only the new simulation.
+ok_ : Text -> Either Rejection (Sim, FillPlan) -> Script Sim
+ok_ label r = fst <$> ok label r
+
+-- | Expect a rejection with `labs/<errorId>`; returns it (for meta checks).
+rejected : Text -> Either Rejection a -> Script Rejection
+rejected errorId r = case r of
+  Left rej
+    | rej.errorId == labsId errorId -> pure rej
+    | otherwise -> abort ("expected " <> labsId errorId <> ", got " <> rej.errorId <> " " <> show rej.meta)
+  Right _ -> abort ("expected " <> labsId errorId <> ", but the operation succeeded")
+
+-- | Every expected (key, value) pair is in the rejection's meta.
+assertRejMeta : Rejection -> [(Text, Text)] -> Script ()
+assertRejMeta rej expected =
+  forA_ expected \(k, v) ->
+    case lookup k rej.meta of
+      Some got | got == v -> pure ()
+      got -> abort (rej.errorId <> ": meta " <> k <> " expected " <> v <> ", got " <> show got)
+
+-- | USD text for debug messages.
+usdText : Atom -> Text
+usdText = show . atomsToUsd
+
+-- ---------------------------------------------------------------------------------------
+-- Fixtures (BUILD_SPEC c.0)
+-- ---------------------------------------------------------------------------------------
+
+-- | F-LEND: senior1 deposits 10,000; junior1 FL 2,000; the curator allocates 12,000;
+-- borrower1 posts 1,000 GPU-hours expiring at start + 30 d (Solidity `_setupLending`).
+fLend : Cast -> PoolParams -> Script Sim
+fLend cast params = do
+  let sim0 = newSim cast params
+  sim1 <- ok_ "F-LEND senior" (seniorDeposit cast.senior1 10000.0 sim0)
+  sim2 <- ok_ "F-LEND first-loss" (flDeposit cast.junior1 2000.0 sim1)
+  sim3 <- ok_ "F-LEND allocate" (allocate 12000.0 sim2)
+  ok_ "F-LEND post" (postHours cast.borrower1 1000 (at (30 * day)) sim3)
+
+-- | F-BOOK without the loan: senior 8,700; FL 1,300; allocate 10,000; borrower1 posts
+-- 6,500 GPU-hours expiring at start + 400 d.
+fBookUnlent : Cast -> PoolParams -> Script Sim
+fBookUnlent cast params = do
+  let sim0 = newSim cast params
+  sim1 <- ok_ "F-BOOK senior" (seniorDeposit cast.senior1 8700.0 sim0)
+  sim2 <- ok_ "F-BOOK first-loss" (flDeposit cast.junior1 1300.0 sim1)
+  sim3 <- ok_ "F-BOOK allocate" (allocate 10000.0 sim2)
+  ok_ "F-BOOK post" (postHours cast.borrower1 6500 (at (400 * day)) sim3)
+
+-- | F-BOOK: the model's book, every dollar lent (Solidity `_lendTheWholePool`).
+fBook : Cast -> PoolParams -> Script Sim
+fBook cast params = do
+  sim <- fBookUnlent cast params
+  ok_ "F-BOOK borrow" (borrow cast.borrower1 10000.0 sim)
+
+-- | Solidity `_loseOnLiquidation`: publish an emergency print priced so that seizing all
+-- of borrower1's collateral leaves `loss` unpaid, then liquidate everything.
+-- answer = (debt - loss) x 100 x INCENTIVE / 1e18 x 10,000 / 8,400 / hours (integer steps).
+loseOnLiquidation : Atom -> Sim -> Script (Sim, FillPlan)
+loseOnLiquidation loss sim = do
+  let b = sim.cast.borrower1
+      pos = positionOf sim b
+      hours = floorDiv pos.collateral 1000000000000000000.0
+      d = debtOf sim.params (accrue sim.params sim.now sim.state.market) pos sim.now
+      a1 = floorDiv ((d - loss) * 100.0 * sim.params.incentiveWad) 1000000000000000000.0
+      answerAtoms = floorDiv (floorDiv (a1 * 10000.0) 8400.0) hours
+      sim1 = publish (atomsToAnswer answerAtoms) True sim
+  ok "liquidation" (actOn sim1 (Some sim.cast.liquidator) b (PLiquidate pos.collateral (usd 20000.0)))
+
+-- ---------------------------------------------------------------------------------------
+-- Assertions on atoms
+-- ---------------------------------------------------------------------------------------
+
+-- | |got - want| <= tol atoms (Solidity `assertApproxEqAbs`).
+assertNear : Text -> Atom -> Atom -> Atom -> Script ()
+assertNear label tol want got =
+  unless (abs (got - want) <= tol) $
+    abort (label <> ": expected " <> show want <> " +/- " <> show tol <> ", got " <> show got)
+
+-- | Exact equality of atoms (Solidity `assertEq`).
+assertAtoms : Text -> Atom -> Atom -> Script ()
+assertAtoms label want got = assertNear label 0.0 want got
+
+-- | A condition with a label.
+check : Text -> Bool -> Script ()
+check label c = unless c $ abort ("check failed: " <> label)
+
+-- | The quote at the current time, or abort.
+quoteNow : Sim -> Script Quote
+quoteNow sim = case quoteOf sim of
+  Right q -> pure q
+  Left rej -> abort ("no quote: " <> rej.errorId)

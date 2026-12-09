@@ -1,0 +1,377 @@
+-- | T-MATH and T-TIME (BUILD_SPEC c.2): the exact atom kernel, units and the ledger-time
+-- helpers of `Labs.Math`, `Labs.Units` and `Labs.Time`.
+--
+-- What is being tested, in Daml terms:
+--   * `Numeric 0` holds integers below 10^38. Its `/` rounds half-even, so the kernel
+--     corrects every quotient to the exact floor / ceiling that Solidity computes, and
+--     falls back to base-10^9 limbs when a product would not fit ("wide path").
+--   * Kernel failures are `failWithStatus` errors with stable ids (`labs/MathDomain`,
+--     `labs/MathOverflow`, `labs/OffGrid`), checked here with `tryFailureStatus`.
+--   * Ledger-time checks (`isLedgerTimeGE/LT/LE`) only exist inside `Update`, so a tiny
+--     test-only template (`TimeProbe`) exposes them as choices.
+--
+-- The 500 reference cases come from the Python twin (`atoms.py`, E2) through
+-- `tests/vectors/math_vectors.json` and the generated `Test.Vectors`.
+module Test.Math where
+
+import Daml.Script
+import DA.Foldable (forA_)
+import DA.Numeric (cast)
+import DA.Time (RelTime, addRelTime, convertMicrosecondsToRelTime, days, seconds)
+
+import Labs.Errors (labsId)
+import Labs.Math
+import Labs.Time
+import Labs.Units
+import Test.Setup
+import Test.Vectors
+
+-- ---------------------------------------------------------------------------------------
+-- Test-only template: ledger-time predicates as choices
+-- ---------------------------------------------------------------------------------------
+
+-- | Exposes the `Update`-only time helpers of `Labs.Time` to scripts.
+template TimeProbe
+  with
+    owner : Party
+  where
+    signatory owner
+
+    -- | `requireLedgerTimeNear t` (LedgerTimeSkew unless ledger time is in [t, t + 60 s)).
+    nonconsuming choice TimeProbe_RequireNear : ()
+      with
+        t : Time
+      controller owner
+      do requireLedgerTimeNear t
+
+    -- | `assertWholeSeconds t` inside a transaction.
+    nonconsuming choice TimeProbe_WholeSeconds : ()
+      with
+        t : Time
+      controller owner
+      do assertWholeSeconds t
+
+    -- | `isFresh asOf maxStaleness` (fail-closed `isLedgerTimeLE`).
+    nonconsuming choice TimeProbe_IsFresh : Bool
+      with
+        asOf : Time
+        maxStaleness : RelTime
+      controller owner
+      do isFresh asOf maxStaleness
+
+-- ---------------------------------------------------------------------------------------
+-- Constants of the pinned values (b.7, b.9.1, b.9.2 defaults)
+-- ---------------------------------------------------------------------------------------
+
+wad : Atom
+wad = 1000000000000000000.0
+
+oracleScale : Atom
+oracleScale = 1000000000000000000000000000000000000.0   -- 10^36
+
+yearAtoms : Atom
+yearAtoms = 31536000.0
+
+lltvWadAtoms : Atom
+lltvWadAtoms = wadToAtoms 0.625
+
+aprWadAtoms : Atom
+aprWadAtoms = wadToAtoms 0.12
+
+incentiveWadAtoms : Atom
+incentiveWadAtoms = wadToAtoms 1.126760563380281690
+
+-- | b.7: price36 = answerAtoms * haircutBps * 10^12 (Solidity `price()`; 3.68 -> 3.0912e24).
+price36Of : Numeric 8 -> Int -> Atom
+price36Of answer haircutBps = mulA (mulA (answerToAtoms answer) (intToAtom haircutBps)) (pow10 12)
+
+-- | b.9.4: maxBorrow = floor(floor(collateral * price36 / 1e36) * lltv / WAD).
+-- The division by ORACLE_SCALE uses `mulDivReducedFloor` (deviation D-1): the plain wide
+-- path rejects divisors >= 10^29, and cancelling the common tens is exact.
+maxBorrowOf : Atom -> Atom -> Atom
+maxBorrowOf collateralAtoms p36 = mulDivFloor (mulDivReducedFloor collateralAtoms p36 oracleScale) lltvWadAtoms wad
+
+-- | b.9.4: interest over dt seconds = floor(tBA * (apr * dt) / (WAD * YEAR)).
+interestOf : Atom -> Int -> Atom
+interestOf tBA dt = mulDivFloor tBA (mulA aprWadAtoms (intToAtom dt)) (mulA wad yearAtoms)
+
+-- | Morpho's liquidation incentive: floor(WAD^2 / (WAD - floor(0.3 WAD * (WAD - lltv) / WAD))).
+incentiveFormula : Atom -> Atom
+incentiveFormula lltv = mulDivFloor wad wad (wad - mulDivFloor 300000000000000000.0 (wad - lltv) wad)
+
+-- ---------------------------------------------------------------------------------------
+-- Helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | Run one reference case for both rounding directions.
+checkMathCase : MathCase -> Script ()
+checkMathCase mc = do
+  rf <- tryPure (\_ -> mulDivFloor mc.a mc.b mc.c)
+  rc <- tryPure (\_ -> mulDivCeil mc.a mc.b mc.c)
+  case mc.expected of
+    MathResult with floorQ; ceilQ -> case (rf, rc) of
+      (Right f, Right c) ->
+        if f == floorQ && c == ceilQ then pure ()
+        else abort (mc.name <> ": floor " <> show f <> " / ceil " <> show c
+                    <> ", expected " <> show floorQ <> " / " <> show ceilQ)
+      _ -> abort (mc.name <> ": unexpected error " <> show (eitherId rf, eitherId rc))
+    MathError with errorId -> case (rf, rc) of
+      (Left ef, Left ec) ->
+        if ef.errorId == labsId errorId && ec.errorId == labsId errorId then pure ()
+        else abort (mc.name <> ": errors " <> ef.errorId <> " / " <> ec.errorId <> ", expected " <> errorId)
+      _ -> abort (mc.name <> ": expected " <> errorId <> ", got " <> show (eitherId rf, eitherId rc))
+  where
+    eitherId r = case r of
+      Left fs -> fs.errorId
+      Right v -> show v
+
+-- | Expect the same kernel error for floor and ceil.
+expectBoth : Text -> Atom -> Atom -> Atom -> Script ()
+expectBoth errorId a b c = do
+  _ <- expectPureLabsError errorId (\_ -> mulDivFloor a b c)
+  _ <- expectPureLabsError errorId (\_ -> mulDivCeil a b c)
+  pure ()
+
+-- ---------------------------------------------------------------------------------------
+-- T-MATH
+-- ---------------------------------------------------------------------------------------
+
+-- | T-MATH-01: all 500 `math_vectors.json` cases (floor, ceil, expected errors).
+t_math_01_referenceVectors : Script ()
+t_math_01_referenceVectors = script do
+  assertEqual "vector count" 500 (length mathCases)
+  forA_ mathCases checkMathCase
+  let nErr = length (filter (\mc -> case mc.expected of MathError {} -> True; _ -> False) mathCases)
+      nWide = length (filter (\mc -> mc.a >= 0.0 && mc.b >= 0.0 && not (fitsFastPath mc.a mc.b)) mathCases)
+  debug ("T-MATH-01: 500 cases ok; expected-error cases", nErr, "wide-path cases", nWide)
+  assertTrue "the vectors exercise the wide path" (nWide > 100)
+  assertTrue "the vectors exercise errors" (nErr > 10)
+
+-- | T-MATH-02: the fast/wide boundary, a * b == 10^38 - 1 (fast) and 10^38 (wide).
+t_math_02_fastWideBoundary : Script ()
+t_math_02_fastWideBoundary = script do
+  let a1 = 9999999999999999999.0      -- 10^19 - 1
+      b1 = 10000000000000000001.0     -- 10^19 + 1;  a1 * b1 = 10^38 - 1
+      a2 = 10000000000000000000.0     -- 10^19;      a2 * a2 = 10^38
+  assertTrue "10^38 - 1 is the fast path" (fitsFastPath a1 b1)
+  assertTrue "maxAtom * 1 is the fast path" (fitsFastPath maxAtom 1.0)
+  assertTrue "10^38 is the wide path" (not (fitsFastPath a2 a2))
+  assertEqual "fast: (10^38 - 1) / 1" maxAtom (mulDivFloor a1 b1 1.0)
+  assertEqual "fast: floor((10^38 - 1) / 10)" 9999999999999999999999999999999999999.0 (mulDivFloor a1 b1 10.0)
+  assertEqual "fast: ceil((10^38 - 1) / 10)" 10000000000000000000000000000000000000.0 (mulDivCeil a1 b1 10.0)
+  assertEqual "wide: 10^38 / 10" 10000000000000000000000000000000000000.0 (mulDivFloor a2 a2 10.0)
+  assertEqual "wide: ceil(10^38 / 10)" 10000000000000000000000000000000000000.0 (mulDivCeil a2 a2 10.0)
+  assertEqual "wide: floor(10^38 / 3)" 33333333333333333333333333333333333333.0 (mulDivFloor a2 a2 3.0)
+  assertEqual "wide: ceil(10^38 / 3)" 33333333333333333333333333333333333334.0 (mulDivCeil a2 a2 3.0)
+  -- the largest wide-path divisor
+  assertEqual "wide: c = 10^29 - 1" 1000000000.0 (mulDivFloor a2 a2 99999999999999999999999999999.0)
+  assertEqual "wide: ceil, c = 10^29 - 1" 1000000001.0 (mulDivCeil a2 a2 99999999999999999999999999999.0)
+  -- limbs round-trip
+  assertEqual "toLimbs/fromLimbs maxAtom" (Some maxAtom) (fromLimbs (toLimbs maxAtom))
+  assertEqual "toLimbs 0" [0.0] (toLimbs 0.0)
+
+-- | T-MATH-03: a result above 10^38 - 1 is labs/MathOverflow (floor, ceil, add, mul).
+t_math_03_overflow : Script ()
+t_math_03_overflow = script do
+  let ten19 = 10000000000000000000.0
+  expectBoth "MathOverflow" ten19 ten19 1.0                 -- 10^38 / 1
+  expectBoth "MathOverflow" maxAtom maxAtom 99999999999999999999999999999.0
+  -- floor fits exactly at maxAtom but the remainder pushes the ceiling over:
+  let a = 100000000000000000040.0
+      b = 99999999999999999999000000000000000000.0
+      c = 100000000000000000039.0
+  assertEqual "floor at the limit" maxAtom (mulDivFloor a b c)
+  _ <- expectPureLabsError "MathOverflow" (\_ -> mulDivCeil a b c)
+  _ <- expectPureLabsError "MathOverflow" (\_ -> addA maxAtom 1.0)
+  _ <- expectPureLabsError "MathOverflow" (\_ -> mulA ten19 ten19)
+  _ <- expectPureLabsError "MathOverflow" (\_ -> atomToInt 9223372036854775808.0)
+  assertEqual "addA at the limit" maxAtom (addA 99999999999999999999999999999999999998.0 1.0)
+  assertEqual "atomToInt max Int" 9223372036854775807 (atomToInt 9223372036854775807.0)
+
+-- | T-MATH-04: c == 0, a negative input, c >= 10^29 on the wide path, pow10 outside 0..37
+-- are labs/MathDomain; subA below zero is labs/NegativeState.
+t_math_04_domain : Script ()
+t_math_04_domain = script do
+  let ten19 = 10000000000000000000.0
+  expectBoth "MathDomain" 1.0 1.0 0.0
+  expectBoth "MathDomain" 1.0 1.0 (-1.0)
+  expectBoth "MathDomain" (-1.0) 1.0 1.0
+  expectBoth "MathDomain" 1.0 (-1.0) 1.0
+  expectBoth "MathDomain" ten19 ten19 100000000000000000000000000000.0    -- c = 10^29, wide
+  -- c = 10^29 is fine on the fast path:
+  assertEqual "fast path ignores the wide bound" 1.0 (mulDivFloor 100000000000000000000000000000.0 1.0 100000000000000000000000000000.0)
+  _ <- expectPureLabsError "MathDomain" (\_ -> floorDiv 1.0 0.0)
+  _ <- expectPureLabsError "MathDomain" (\_ -> floorDiv (-1.0) 3.0)
+  _ <- expectPureLabsError "MathDomain" (\_ -> pow10 38)
+  _ <- expectPureLabsError "MathDomain" (\_ -> pow10 (-1))
+  _ <- expectPureLabsError "NegativeState" (\_ -> subA 1.0 2.0)
+  assertEqual "pow10 0" 1.0 (pow10 0)
+  assertEqual "pow10 37" 10000000000000000000000000000000000000.0 (pow10 37)
+
+-- | T-MATH-05: floorDiv corrects Numeric's half-even division: 5/2 = 2, 7/2 = 3,
+-- ceilDiv 5/2 = 3.
+t_math_05_floorDivCorrectsHalfEven : Script ()
+t_math_05_floorDivCorrectsHalfEven = script do
+  -- the raw built-in, for the record: half-even
+  assertEqual "Numeric 5/2 (half-even)" 2.0 ((5.0 : Numeric 0) / 2.0)
+  assertEqual "Numeric 7/2 (half-even)" 4.0 ((7.0 : Numeric 0) / 2.0)
+  -- the kernel
+  assertEqual "floorDiv 5 2" 2.0 (floorDiv 5.0 2.0)
+  assertEqual "floorDiv 7 2" 3.0 (floorDiv 7.0 2.0)
+  assertEqual "ceilDiv 5 2" 3.0 (ceilDiv 5.0 2.0)
+  assertEqual "ceilDiv 4 2" 2.0 (ceilDiv 4.0 2.0)
+  assertEqual "floorDiv 1 3" 0.0 (floorDiv 1.0 3.0)
+  assertEqual "floorDiv 2 3" 0.0 (floorDiv 2.0 3.0)
+  assertEqual "ceilDiv 1 3" 1.0 (ceilDiv 1.0 3.0)
+  assertEqual "floorDiv 0 7" 0.0 (floorDiv 0.0 7.0)
+  assertEqual "modA 7 2" 1.0 (modA 7.0 2.0)
+  -- near the top: q * c would overflow, (q - 1) * c does not
+  assertEqual "floorDiv maxAtom 2" 49999999999999999999999999999999999999.0 (floorDiv maxAtom 2.0)
+  assertEqual "ceilDiv maxAtom 2" 50000000000000000000000000000000000000.0 (ceilDiv maxAtom 2.0)
+  assertEqual "subFloor0" 0.0 (subFloor0 3.0 5.0)
+  assertEqual "subFloor0 positive" 2.0 (subFloor0 5.0 3.0)
+  assertEqual "min'" 3.0 (min' 3.0 5.0)
+  assertEqual "max'" 5.0 (max' 3.0 5.0)
+
+-- | T-MATH-06: usdToAtoms 1.0000001 is labs/OffGrid; shift round trips for every scale.
+t_math_06_unitsGridAndRoundTrips : Script ()
+t_math_06_unitsGridAndRoundTrips = script do
+  _ <- expectPureLabsError "OffGrid" (\_ -> usdToAtoms 1.0000001)
+  assertTrue "1.0000001 is off grid" (not (onGrid6 1.0000001))
+  assertTrue "1.000001 is on grid" (onGrid6 1.000001)
+  assertEqual "usdToAtoms 1.5" 1500000.0 (usdToAtoms 1.5)
+  assertEqual "usdToAtoms 1932.000001" 1932000001.0 (usdToAtoms 1932.000001)
+  forA_ [0.0, 0.000001, 1.5, 10000.0, 1932.000001, 123456789012.345678] $ \x ->
+    assertEqual ("USD round trip " <> show x) x (atomsToUsd (usdToAtoms x))
+  forA_ [0.0, 0.000000000001, 1.0, 10000.123456789012] $ \x ->
+    assertEqual ("shares round trip " <> show x) x (atomsToShares (sharesToAtoms x))
+  forA_ [0.0, 0.000000000000000001, 1000.0, 6500.5] $ \x ->
+    assertEqual ("hours round trip " <> show x) x (atomsToHours (hoursToAtoms x))
+  forA_ [0.625, 0.12, 1.126760563380281690] $ \x ->
+    assertEqual ("wad round trip " <> show x) x (atomsToWad (wadToAtoms x))
+  forA_ [3.68, 1.472, 3.653429, 0.00000001] $ \x ->
+    assertEqual ("answer round trip " <> show x) x (atomsToAnswer (answerToAtoms x))
+  assertEqual "hours 1000 -> atoms" 1000000000000000000000.0 (hoursToAtoms 1000.0)
+  assertEqual "answer 3.68 -> atoms" 368000000.0 (answerToAtoms 3.68)
+  assertEqual "roundUsdDown" 1.234567 (roundUsdDown 1.2345678)
+  assertEqual "roundUsdUp" 1.234568 (roundUsdUp 1.2345671)
+  assertEqual "roundUsdUp on grid" 1.234567 (roundUsdUp 1.234567)
+  assertEqual "viewAmount18 truncates" 1.2345678901 (viewAmount18 1.234567890123456789)
+  assertEqual "viewAmount12 truncates" 1.2345678901 (viewAmount12 1.234567890123)
+
+-- | T-MATH-07: price36(3.68) = 3.0912e24 and the value of 1e18 hour atoms = 3,091,200.
+t_math_07_price36 : Script ()
+t_math_07_price36 = script do
+  let p36 = price36Of 3.68 8400
+  assertEqual "price36(3.68)" 3091200000000000000000000.0 p36
+  assertEqual "value(1e18 hour atoms)" 3091200.0 (mulDivReducedFloor wad p36 oracleScale)
+  assertEqual "value(1e18 hour atoms), ceil" 3091200.0 (mulDivReducedCeil wad p36 oracleScale)
+  -- Deviation D-1, made visible: the plain kernel refuses the 10^36 divisor on the wide
+  -- path (1e18 x 3.0912e24 > 10^38), the reduced form cancels 10^20 and stays exact.
+  _ <- expectPureLabsError (labsId "MathDomain") (\_ -> mulDivFloor wad p36 oracleScale)
+  assertEqual "reduced == plain where both work" (mulDivFloor 1000.0 p36 oracleScale)
+    (mulDivReducedFloor 1000.0 p36 oracleScale)
+  -- pricePerHour = answer * 8400 / 10000, exact on Decimal (8 + 2 dp)
+  let answer : Numeric 8 = 3.68
+      pricePerHour : Decimal = cast @10 answer * 0.84
+  assertEqual "pricePerHour" 3.0912 pricePerHour
+
+-- | T-MATH-08: maxBorrow(1,000 h, 3.68) = 1,932,000,000 atoms (= 1,932.000000 USD).
+t_math_08_maxBorrow : Script ()
+t_math_08_maxBorrow = script do
+  let mb = maxBorrowOf (hoursToAtoms 1000.0) (price36Of 3.68 8400)
+  assertEqual "maxBorrow" 1932000000.0 mb
+  assertEqual "maxBorrow in USD" 1932.0 (atomsToUsd mb)
+  -- the advance rate: 0.84 * 0.625 = 52.5 % of 3.68 per hour
+  assertEqual "advance per hour" 1932000.0 (maxBorrowOf (hoursToAtoms 1.0) (price36Of 3.68 8400))
+
+-- | T-MATH-09: interest on 1,000 USD at 12 % APR for one year = 120,000,000 atoms.
+t_math_09_interestOneYear : Script ()
+t_math_09_interestOneYear = script do
+  assertEqual "interest(1000, 1y)" 120000000.0 (interestOf (usdToAtoms 1000.0) year)
+  assertEqual "interest(1000, 1d), floor" 328767.0 (interestOf (usdToAtoms 1000.0) 86400)
+
+-- | T-MATH-10: the incentive constant equals Morpho's formula (and is <= 1.15).
+t_math_10_incentiveFormula : Script ()
+t_math_10_incentiveFormula = script do
+  assertEqual "incentive atoms (c.3 golden)" 1126760563380281690.0 incentiveWadAtoms
+  assertEqual "incentive == formula(lltv 0.625)" incentiveWadAtoms (incentiveFormula lltvWadAtoms)
+  assertTrue "incentive <= 1.15" (incentiveWadAtoms <= wadToAtoms 1.15)
+
+-- ---------------------------------------------------------------------------------------
+-- T-TIME
+-- ---------------------------------------------------------------------------------------
+
+-- | T-TIME-01: assertWholeSeconds rejects fractional micros (pure, in a script, and inside
+-- a transaction).
+t_time_01_wholeSeconds : Script ()
+t_time_01_wholeSeconds = script do
+  setTime start
+  p <- allocateParty "time-probe-01"
+  probe <- submit p do createCmd TimeProbe with owner = p
+  let half = addRelTime start (convertMicrosecondsToRelTime 500000)
+      oneMicro = addRelTime start (convertMicrosecondsToRelTime 1)
+  assertTrue "start is whole" (isWholeSeconds start)
+  assertTrue "start + 0.5 s is not whole" (not (isWholeSeconds half))
+  r <- tryFailureStatus (assertWholeSeconds half)
+  case r of
+    Left fs -> assertEqual "script-side error" (labsId "LedgerTimeSkew") fs.errorId
+    Right _ -> abort "assertWholeSeconds accepted 0.5 s"
+  _ <- expectLabsError "LedgerTimeSkew" (trySubmit p (exerciseCmd probe TimeProbe_WholeSeconds with t = half))
+  _ <- expectLabsError "LedgerTimeSkew" (trySubmit p (exerciseCmd probe TimeProbe_WholeSeconds with t = oneMicro))
+  _ <- expectOk "whole second" (trySubmit p (exerciseCmd probe TimeProbe_WholeSeconds with t = start))
+  assertEqual "toSeconds start" 1799020800 (toSeconds start)
+  assertEqual "toSeconds floors" 1799020800 (toSeconds half)
+  assertEqual "microsOf start (c.3 golden)" 1799020800000000 (microsOf start)
+  assertEqual "fromSeconds" start (fromSeconds 1799020800)
+  assertEqual "fromMicros" half (fromMicros 1799020800500000)
+
+-- | T-TIME-02: requireLedgerTimeNear bounds an explicit mint / batch time to
+-- [ledger time - 60 s, ledger time]: now + 1 s fails, now - 60 s fails, now - 59 s and now
+-- pass (same bounds as T-BATCH-05).
+t_time_02_ledgerTimeNear : Script ()
+t_time_02_ledgerTimeNear = script do
+  setTime start
+  advance 3600
+  p <- allocateParty "time-probe-02"
+  probe <- submit p do createCmd TimeProbe with owner = p
+  now <- getTime
+  let near t = trySubmit p (exerciseCmd probe TimeProbe_RequireNear with t)
+  _ <- expectLabsError "LedgerTimeSkew" (near (plusSeconds now 1))
+  _ <- expectLabsError "LedgerTimeSkew" (near (plusSeconds now (-60)))
+  _ <- expectOk "now - 59 s" (near (plusSeconds now (-59)))
+  _ <- expectOk "now" (near now)
+  pure ()
+
+-- | T-TIME-03: the stale boundary through `isLedgerTimeLE`: an asOf exactly 172,800 s old
+-- is fresh, 172,801 s is stale (fail-closed).
+t_time_03_staleBoundary : Script ()
+t_time_03_staleBoundary = script do
+  setTime start
+  p <- allocateParty "time-probe-03"
+  probe <- submit p do createCmd TimeProbe with owner = p
+  let maxStale = days 2
+      fresh = submit p (exerciseCmd probe TimeProbe_IsFresh with asOf = start; maxStaleness = maxStale)
+  advance 172800
+  f1 <- fresh
+  assertTrue "age 172,800 s is fresh" f1
+  t1 <- getTime
+  assertEqual "ageSeconds" 172800 (ageSeconds start t1)
+  advance 1
+  f2 <- fresh
+  assertTrue "age 172,801 s is stale" (not f2)
+  now <- getTime
+  assertEqual "ageSeconds stale" 172801 (ageSeconds start now)
+
+-- | T-TIME-04: secondsBetween with a negative interval is labs/TimeRegression.
+t_time_04_timeRegression : Script ()
+t_time_04_timeRegression = script do
+  let later = plusSeconds start 10
+  assertEqual "secondsBetween forward" 10 (secondsBetween start later)
+  assertEqual "secondsBetween zero" 0 (secondsBetween start start)
+  assertEqual "secondsBetween floors sub-second" 0
+    (secondsBetween start (addRelTime start (convertMicrosecondsToRelTime 999999)))
+  fs <- expectPureLabsError "TimeRegression" (\_ -> secondsBetween later start)
+  assertMeta fs [("from", show (microsOf later)), ("to", show (microsOf start))]
+  assertEqual "year" 31536000 year
+  assertEqual "seconds helper" (seconds 5) (secondsRel 5)

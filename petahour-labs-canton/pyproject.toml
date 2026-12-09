@@ -1,0 +1,37 @@
+# Petahour Labs on Canton: the Python side of the PoC (reference kernel, simulator, client).
+# The package lives in offchain/petahour_canton. Demo code only: no production keys or data.
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "petahour-canton"
+version = "0.1.0"
+description = "Petahour Labs on Canton PoC: exact Python twin of the Daml pool, Canton simulator and JSON Ledger API client (demo only)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests",
+    "cryptography",
+    "pandas",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+# pycryptodome gives a fast Keccak-256; without it the pure-Python Keccak-f[1600] is used.
+fast = ["pycryptodome"]
+test = ["pytest>=7"]
+
+[tool.setuptools.packages.find]
+where = ["offchain"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["offchain"]
+addopts = "-m \"not heavy and not slow\""
+markers = [
+    "live: needs the local Canton sandbox (JSON Ledger API on localhost:7575); auto-skips when /livez does not answer",
+    "heavy: long property runs (for example 200,000 invariant actions); run with -m heavy",
+    "slow: executes the notebook or other multi-minute jobs; run with -m slow",
+]

@@ -1,0 +1,982 @@
+-- | T-FLY (BUILD_SPEC c, FirstLossYieldTest): the two tranches of one pool, on pure state.
+--
+-- The financial model's book (fixture F-BOOK): seniors 8,700, first-loss 1,300, every
+-- dollar lent at 12% against 6,500 GPU-hours. A year of interest is 1,200: the curator
+-- takes 120, seniors their 8% hurdle (696), and first-loss keeps what is left after credit
+-- losses. Losses land on first-loss capital first and only then on seniors.
+--
+-- The LEDGER-level rows are at the end of this module (E1.4b): T-FLY-32 (one merged
+-- PoolLedger per pool: no bind choice exists), T-FLY-33 (CreatePool needs the governance
+-- threshold), T-FLY-11 replayed on the ledger (a standing bid's liquidation and a
+-- first-loss redeem in ONE batch: the redeem gets the post-loss value), and the b.12
+-- standing-bid rules (price limit, eligibility, expiry, the Labs desk backstop). T-FLY-10
+-- on the ledger is part of Test.S6 (the snapshot shows the loss in the liquidation batch).
+module Test.FirstLoss where
+
+import Daml.Script
+import DA.Foldable (forA_)
+
+import Labs.Math
+import Labs.Pool.Config
+import Labs.Pool.Logic
+import Labs.Types (Tranche(..))
+import Test.PoolPure
+
+-- ledger-level rows
+import DA.Time (addRelTime, days)
+import Labs.Errors (labsId)
+import Labs.Governance (OpsAction(..), OpsRules_Propose(..))
+import Labs.Iface.Allocation (Allocation, AllocationSpecification(..), SettlementInfo(..), TransferLeg(..))
+import Labs.Iface.Transfer (AnyPreapproval)
+import Labs.Iface.Types (emptyMetadata)
+import Labs.Liquidation (LiquidationOpportunity, Opportunity_Expire(..), StandingBid(..), StandingBid_Cancel(..))
+import Labs.Membership (LabsMember)
+import Labs.Pool.Batch (outcomeRef)
+import Labs.Pool.Holding (TrancheHolding(..))
+import Labs.Pool.Intent (IntentOp(..))
+import Labs.Pool.Ledger (BatchItem(ItemBidFill, ItemHousekeeping), Housekeeping(HkBurnStale), ItemOutcome(..), PoolLedger(..), poolStateOf)
+import Labs.Pool.Snapshot (PoolSnapshot(..))
+import Labs.Pool.State (PoolState(..), PositionState(..))
+import Labs.Types (BatchMode(..), Mode(..))
+import Labs.Units (atomsToUsd, hoursToAtoms, sharesToAtoms, usdToAtoms)
+import MockCash.Usdcx (UsdcxRules_Allocate(..))
+import Test.Escape (monitorOf, tryFlag)
+import Test.Fees (tenBatchWorld)
+import qualified Test.Setup as S
+
+-- | The model's constants (atoms).
+seniorCap, firstLossCap, loans, interestYear, curatorYear, seniorYieldYear : Atom
+seniorCap = usd 8700.0
+firstLossCap = usd 1300.0
+loans = usd 10000.0
+interestYear = usd 1200.0
+curatorYear = usd 120.0
+seniorYieldYear = usd 696.0
+
+-- | One cent: the Solidity tolerance for losses priced through an integer TCPI answer.
+cent : Atom
+cent = 10000.0
+
+-- | Solidity `_checkModel`: F-BOOK, a year, a loss of `lossBps` of the loans on liquidation,
+-- settle. left = interest - curator - losses - senior yield; return = left / first-loss.
+checkModel : Int -> Int -> Script ()
+checkModel lossBps returnBps = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  let target = floorDiv (loans * intToAtom lossBps) 10000.0
+  (sim1, _) <- loseOnLiquidation target (warpTo (365 * day) sim)
+  let losses = sim1.state.market.badDebtTotal
+  assertNear "the loss the case calls for" cent target losses
+  sim2 <- ok_ "settle" (settleNow sim1)
+  let left = interestYear - curatorYear - losses - seniorYieldYear
+  assertNear "curator" 3.0 curatorYear (curatorVal sim2)
+  assertNear "senior" 3.0 (seniorCap + seniorYieldYear) (seniorValue sim2 cast.senior1)
+  assertNear "first-loss" 3.0 (firstLossCap + left) (firstLossClaim sim2)
+  assertNear "return on first-loss capital (bps)" 1.0 (intToAtom returnBps) (floorDiv (left * 10000.0) firstLossCap)
+
+-- | 1% losses: 21.85% on first-loss capital.
+t_fly_01_theModelsBaseCase : Script ()
+t_fly_01_theModelsBaseCase = checkModel 100 2185
+
+-- | 3% losses: 6.46%.
+t_fly_02_theModelsBearCase : Script ()
+t_fly_02_theModelsBearCase = checkModel 300 646
+
+-- | 0.5% losses: 25.69%.
+t_fly_03_theModelsBullCase : Script ()
+t_fly_03_theModelsBullCase = checkModel 50 2569
+
+t_fly_04_theModelWithNoLossesAtAll : Script ()
+t_fly_04_theModelWithNoLossesAtAll = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  let sim1 = warpTo (365 * day) sim
+  assertNear "senior" 3.0 (seniorCap + seniorYieldYear) (seniorValue sim1 cast.senior1)
+  assertNear "first-loss 1,300 + 384" 3.0 (firstLossCap + usd 384.0) (firstLossClaim sim1)
+  -- 384 / 1,300 = 2,953 bps
+  assertAtoms "return (bps)" 2953.0 (floorDiv (usd 384.0 * 10000.0) firstLossCap)
+
+t_fly_05_firstLossMoneyIsLentAndTheTrancheHoldsNone : Script ()
+t_fly_05_firstLossMoneyIsLentAndTheTrancheHoldsNone = do
+  cast <- allocateCast
+  unlent <- fBookUnlent cast defaultParams
+  sim <- ok_ "borrow" (borrow cast.borrower1 10000.0 unlent)
+  assertAtoms "no idle cash" 0.0 sim.state.vault.idle
+  assertAtoms "every dollar is lent" loans sim.state.market.tBA
+  -- the first-loss money went into the one pool: 8,700 + 1,300 supplied to the market
+  assertAtoms "supplied" loans (vaultSupplyAssets sim.params sim.state.market sim.now)
+
+-- | A fifth of a year: seniors 8,700 + 139.20 (their 8%, no more); settle compounds it, so
+-- the next fifth earns on 8,839.20 (x 1.016).
+t_fly_06_seniorsNeverOutrunTheirYield : Script ()
+t_fly_06_seniorsNeverOutrunTheirYield = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  let sim1 = warpTo (73 * day) sim
+      fifth = seniorCap + floorDiv seniorYieldYear 5.0
+  assertNear "8,700 + 139.20" 3.0 fifth (seniorValue sim1 cast.senior1)
+  check "first-loss earns the rest" (firstLossClaim sim1 > firstLossCap)
+  sim2 <- ok_ "settle" (settleNow sim1)
+  let sim3 = warpTo (146 * day) sim2
+  assertNear "compounds at settlement" 3.0 (floorDiv (fifth * 10160.0) 10000.0) (seniorValue sim3 cast.senior1)
+
+-- | F-LEND, 1,000 lent for a year: 120 of interest is below the seniors' 8% on 10,000, so
+-- first-loss gets nothing above its capital.
+t_fly_07_firstLossEarnsNothingBelowTheHurdle : Script ()
+t_fly_07_firstLossEarnsNothingBelowTheHurdle = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  let sim2 = warpTo (365 * day) sim1
+  assertAtoms "residual holders are paid last" (usd 2000.0) (firstLossClaim sim2)
+  assertNear "seniors keep what was earned" 2.0 (usd 10120.0) (totalAssets sim2)
+
+-- | Half lent in year one: 540 net of the fee against a 696 hurdle, so first-loss stays at
+-- 1,300; year two must make up the shortfall before first-loss earns; seniors end the two
+-- years at 8,700 x 1.1664 = 10,147.68.
+t_fly_08_aThinYearIsMadeUpBeforeFirstLossEarns : Script ()
+t_fly_08_aThinYearIsMadeUpBeforeFirstLossEarns = do
+  cast <- allocateCast
+  unlent <- fBookUnlent cast defaultParams
+  sim1 <- ok_ "borrow 5,000" (borrow cast.borrower1 5000.0 unlent)
+  sim2 <- ok_ "settle" (settleNow (warpTo (365 * day) sim1))
+  assertAtoms "year one: nothing for first-loss" firstLossCap (firstLossClaim sim2)
+  sim3 <- ok_ "borrow 4,400" (borrow cast.borrower1 4400.0 (publish 3.68 False sim2))
+  assertAtoms "the shortfall comes first" firstLossCap (firstLossClaim (warpTo (395 * day) sim3))
+  let sim4 = warpTo (730 * day) sim3
+  check "year two pays once it is made up" (firstLossClaim sim4 > firstLossCap)
+  assertNear "seniors hold two years of 8%" 3.0 (floorDiv (seniorCap * 11664.0) 10000.0) (seniorValue sim4 cast.senior1)
+  assertNear "10,147.68" 3.0 (usd 10147.68) (seniorValue sim4 cast.senior1)
+
+-- | Unsettled first-loss earnings move with the seniors' accruing hurdle; settled ones are final.
+t_fly_09_settledEarningsAreFinalAndUnsettledOnesAreNot : Script ()
+t_fly_09_settledEarningsAreFinalAndUnsettledOnesAreNot = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  let sim1 = warpTo (30 * day) sim
+      quoted = firstLossClaim sim1
+  check "earned something" (quoted > firstLossCap)
+  sim2 <- ok_ "repay all" (repayAll cast.borrower1 sim1)
+  -- branch 1: nobody settles; with nothing lent the seniors' yield catches up
+  check "not yet final" (firstLossClaim (warpTo (60 * day) sim2) < quoted)
+  -- branch 2: settle first
+  sim3 <- ok_ "settle" (settleNow sim2)
+  assertNear "final once settled" 3.0 quoted (firstLossClaim (warpTo (60 * day) sim3))
+
+-- | The liquidation's own step already shows the loss: no separate settle.
+t_fly_10_aLossLandsTheMomentTheMarketRecordsIt : Script ()
+t_fly_10_aLossLandsTheMomentTheMarketRecordsIt = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  let before = seniorValue sim cast.senior1
+  (sim1, plan) <- loseOnLiquidation (usd 500.0) sim
+  assertNear "bad debt" cent (usd 500.0) plan.badDebt
+  assertNear "seniors never see it" 3.0 before (seniorValue sim1 cast.senior1)
+  assertNear "first-loss is down already" cent (firstLossCap - usd 500.0) (firstLossClaim sim1)
+
+-- | After the loss (class 1), a first-loss redeem (class 5) gets the post-loss value.
+t_fly_11_firstLossCannotRunAheadOfALoss : Script ()
+t_fly_11_firstLossCannotRunAheadOfALoss = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  (sim1, _) <- loseOnLiquidation (usd 500.0) sim
+  (sim2, plan) <- ok "junior redeems all" (flRedeemAll cast.junior1 sim1)
+  assertNear "junior gets 800" cent (firstLossCap - usd 500.0) plan.payout
+  assertNear "and the seniors did not pay for the exit" 3.0 seniorCap (seniorValue sim2 cast.senior1)
+
+t_fly_12_nobodyCanBuySeniorSharesAtADiscountAfterALoss : Script ()
+t_fly_12_nobodyCanBuySeniorSharesAtADiscountAfterALoss = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  (sim1, _) <- loseOnLiquidation (usd 500.0) sim
+  sim2 <- ok_ "newcomer deposits 1,000" (seniorDeposit cast.newcomer 1000.0 sim1)
+  sim3 <- ok_ "settle" (settleNow sim2)
+  (_, plan) <- ok "newcomer redeems" (seniorRedeemAll cast.newcomer sim3)
+  check "no discount" (plan.payout <= usd 1000.0)
+
+-- | Loss 2,000 > first-loss 1,300: first-loss is wiped out and seniors lose the other 700.
+t_fly_13_aLossBeyondFirstLossReachesSeniors : Script ()
+t_fly_13_aLossBeyondFirstLossReachesSeniors = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  (sim1, _) <- loseOnLiquidation (usd 2000.0) sim
+  assertAtoms "first-loss wiped" 0.0 (firstLossClaim sim1)
+  assertNear "seniors 8,000" cent (seniorCap - usd 700.0) (seniorValue sim1 cast.senior1)
+  sim2 <- ok_ "settle" (settleNow sim1)
+  assertAtoms "badDebtCovered 1,300" firstLossCap sim2.state.vault.badDebtCovered
+
+-- | Wiped out by a 2,000 loss (F-BOOK); used by T-FLY-14..18.
+wipedOut : Cast -> Script Sim
+wipedOut cast = do
+  sim <- fBook cast defaultParams
+  fst <$> loseOnLiquidation (usd 2000.0) sim
+
+t_fly_14_newFirstLossMoneyDoesNotInheritAnOldLoss : Script ()
+t_fly_14_newFirstLossMoneyDoesNotInheritAnOldLoss = do
+  cast <- allocateCast
+  sim <- wipedOut cast
+  -- Solidity: straight into the worthless tranche
+  sim1 <- ok_ "newcomer deposits 500" (flDeposit cast.newcomer 500.0 sim)
+  assertNear "the old loss stays where it fell" 1.0 (usd 500.0) (flValue sim1 cast.newcomer)
+  assertAtoms "the wiped-out holders stay wiped out" 0.0 (flValue sim1 cast.junior1)
+  -- BUILD_SPEC: clear first (new generation), then 1,000 is worth 1,000
+  sim2 <- ok_ "clear" (act sim cast.anyone PClearWorthless)
+  sim3 <- ok_ "newcomer deposits 1,000" (flDeposit cast.newcomer 1000.0 sim2)
+  assertNear "new generation at par" 1.0 (usd 1000.0) (flValue sim3 cast.newcomer)
+
+t_fly_15_anyoneCanClearSharesThatAreWorthNothing : Script ()
+t_fly_15_anyoneCanClearSharesThatAreWorthNothing = do
+  cast <- allocateCast
+  sim <- wipedOut cast
+  sim1 <- ok_ "an outsider clears" (act sim cast.outsider PClearWorthless)
+  assertAtoms "flSupply" 0.0 sim1.state.vault.flSupply
+  check "flGeneration 1" (sim1.state.vault.flGeneration == 1)
+  (sim2, plan) <- ok "newcomer deposits 500" (flDeposit cast.newcomer 500.0 sim1)
+  assertAtoms "new money starts at the launch price" (usd 500.0 * 1000000.0) plan.sharesMinted
+  check "minted into generation 1" (plan.mintGeneration == 1)
+  assertNear "value" 1.0 (usd 500.0) (flValue sim2 cast.newcomer)
+  -- the old generation's holdings are stale: listing them fails, housekeeping burns them
+  _ <- rejected "GenerationStale"
+         (act sim2 cast.junior1 (PFirstLossRedeem 1.0 [HoldingIn cast.junior1 FirstLoss 0 (flShares sim cast.junior1)]))
+  (_, burn) <- ok "burn stale" (hk sim2 (PBurnStale [HoldingIn cast.junior1 FirstLoss 0 (flShares sim cast.junior1)]))
+  assertAtoms "burned" (flShares sim cast.junior1) burn.sharesBurned
+  _ <- rejected "GenerationStale" (hk sim2 (PBurnStale [HoldingIn cast.newcomer FirstLoss 1 1.0]))
+  pure ()
+
+t_fly_16_sharesWithValueCannotBeCleared : Script ()
+t_fly_16_sharesWithValueCannotBeCleared = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  _ <- rejected "StillHasValue" (act sim cast.outsider PClearWorthless)
+  check "junior still holds shares" (flShares sim cast.junior1 > 0.0)
+
+t_fly_17_clearingCannotMoveALossBackOntoSeniors : Script ()
+t_fly_17_clearingCannotMoveALossBackOntoSeniors = do
+  cast <- allocateCast
+  sim <- wipedOut cast
+  let before = seniorValue sim cast.senior1
+  assertNear "seniors bear only what first-loss could not" cent (seniorCap - usd 700.0) before
+  sim1 <- ok_ "clear (nobody has settled yet)" (act sim cast.anyone PClearWorthless)
+  assertNear "and clearing changes nothing" 3.0 before (seniorValue sim1 cast.senior1)
+  assertAtoms "badDebtCovered" firstLossCap sim1.state.vault.badDebtCovered
+
+t_fly_18_nothingForFirstLossUntilSeniorsRecoverALossTheyTook : Script ()
+t_fly_18_nothingForFirstLossUntilSeniorsRecoverALossTheyTook = do
+  cast <- allocateCast
+  sim <- wipedOut cast
+  sim1 <- ok_ "newcomer deposits 500" (flDeposit cast.newcomer 500.0 sim)
+  -- 100 arrives, far short of the 700 the seniors lost
+  sim2 <- ok_ "donate 100" (act sim1 cast.anyone (PDonate (usd 100.0)))
+  assertNear "first-loss gets none of it" 1.0 (usd 500.0) (firstLossClaim sim2)
+
+-- | Solidity `_crashAFullBook`: F-BOOK but 5,282 GPU-hours (the loan is 98% of the limit,
+-- as in the S6 stress), an emergency print at keepPct% of 3.68, liquidate everything.
+crashAFullBook : Cast -> Int -> Script Sim
+crashAFullBook cast keepPct = do
+  let sim0 = newSim cast defaultParams
+  sim1 <- ok_ "senior" (seniorDeposit cast.senior1 8700.0 sim0)
+  sim2 <- ok_ "first-loss" (flDeposit cast.junior1 1300.0 sim1)
+  sim3 <- ok_ "allocate" (allocate 10000.0 sim2)
+  sim4 <- ok_ "post 5,282 h" (postHours cast.borrower1 5282 (at (400 * day)) sim3)
+  sim5 <- ok_ "borrow" (borrow cast.borrower1 10000.0 sim4)
+  let sim6 = publish (3.68 * intToNumeric keepPct / 100.0) True sim5
+  ok_ "liquidate all" (actOn sim6 (Some cast.liquidator) cast.borrower1 (PLiquidate (hoursA 5282) (usd 20000.0)))
+
+-- | |got - want| <= want x relBps / 10,000 (Solidity `assertApproxEqRel`, 0.002e18 = 20 bps).
+assertRel : Text -> Atom -> Atom -> Atom -> Script ()
+assertRel label relBps want got = assertNear label (floorDiv (want * relBps) 10000.0) want got
+
+t_fly_19_atTheModelsRatioAFortyPercentCrashIsAllButCovered : Script ()
+t_fly_19_atTheModelsRatioAFortyPercentCrashIsAllButCovered = do
+  cast <- allocateCast
+  sim <- crashAFullBook cast 60
+  let loss = sim.state.market.badDebtTotal
+      lenderV = seniorValue sim cast.senior1
+  assertRel "13.06% of the loan is lost" 20.0 (floorDiv (loans * 1306.0) 10000.0) loss
+  assertAtoms "first-loss capital is used up" 0.0 (firstLossClaim sim)
+  assertNear "seniors lose only the last sliver" 3.0 (seniorCap - (loss - firstLossCap)) lenderV
+  check "under 0.1% of senior capital" (seniorCap - lenderV < floorDiv seniorCap 1000.0)
+  -- the senior loss is about 0.07%
+  assertNear "senior loss (bps)" 1.0 7.0 (floorDiv ((seniorCap - lenderV) * 10000.0) seniorCap)
+
+t_fly_20_atTheModelsRatioASixtyPercentCrashReachesSeniors : Script ()
+t_fly_20_atTheModelsRatioASixtyPercentCrashReachesSeniors = do
+  cast <- allocateCast
+  sim <- crashAFullBook cast 40
+  let loss = sim.state.market.badDebtTotal
+      lenderV = seniorValue sim cast.senior1
+  assertRel "about 42% of the loan is lost" 20.0 (floorDiv (loans * 420.0) 1000.0) loss
+  assertAtoms "first-loss capital is gone" 0.0 (firstLossClaim sim)
+  assertNear "seniors lose the rest" 3.0 (seniorCap - (loss - firstLossCap)) lenderV
+  -- seniors -33.4%
+  assertNear "senior loss (0.1%)" 1.0 334.0 (floorDiv ((seniorCap - lenderV) * 1000.0) seniorCap)
+
+t_fly_21_theIncentiveFollowsMorphosFormula : Script ()
+t_fly_21_theIncentiveFollowsMorphosFormula = do
+  let lltv = defaultParams.lltvWad
+      -- the Solidity test's own formula: 1e36 / (lltv x 3 / 10 + 0.7e18)
+      factor = floorDiv 1000000000000000000000000000000000000.0 (floorDiv (lltv * 3.0) 10.0 + 700000000000000000.0)
+  assertAtoms "incentive" 1126760563380281690.0 defaultParams.incentiveWad
+  assertAtoms "Morpho's formula" (min factor maxIncentiveWad) defaultParams.incentiveWad
+  assertAtoms "morphoIncentiveWad" 1126760563380281690.0 (morphoIncentiveWad lltv)
+  check "capped at 1.15" (defaultParams.incentiveWad <= maxIncentiveWad)
+
+t_fly_22_theAdvanceIsUnchangedByTheSplit : Script ()
+t_fly_22_theAdvanceIsUnchangedByTheSplit = do
+  -- 84% x 62.5% = 52.5% of TCPI, whatever the senior / first-loss split
+  assertAtoms "advance (bps)" 5250.0 (floorDiv (8400.0 * defaultParams.lltvWad) 1000000000000000000.0)
+  cast <- allocateCast
+  a <- fBookUnlent cast defaultParams
+  let b0 = newSim cast defaultParams
+  b1 <- ok_ "senior" (seniorDeposit cast.senior1 5000.0 b0)
+  b2 <- ok_ "first-loss" (flDeposit cast.junior1 5000.0 b1)
+  b3 <- ok_ "allocate" (allocate 10000.0 b2)
+  b <- ok_ "post" (postHours cast.borrower1 6500 (at (400 * day)) b3)
+  qa <- quoteNow a
+  qb <- quoteNow b
+  assertAtoms "same borrowing limit"
+    (maxBorrow a.params (positionOf a cast.borrower1) qa a.now)
+    (maxBorrow b.params (positionOf b cast.borrower1) qb b.now)
+
+t_fly_23_aLateFirstLossInvestorCannotCatchPastEarnings : Script ()
+t_fly_23_aLateFirstLossInvestorCannotCatchPastEarnings = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  let sim1 = warpTo (182 * day) sim
+      earned = flValue sim1 cast.junior1
+  check "earned" (earned > firstLossCap)
+  sim2 <- ok_ "newcomer deposits 1,000" (flDeposit cast.newcomer 1000.0 sim1)
+  assertNear "late investor at par" 2.0 (usd 1000.0) (flValue sim2 cast.newcomer)
+  assertNear "junior keeps its earnings" 2.0 earned (flValue sim2 cast.junior1)
+
+t_fly_24_interestEarnedWithNoFirstLossStaysWithSeniors : Script ()
+t_fly_24_interestEarnedWithNoFirstLossStaysWithSeniors = do
+  cast <- allocateCast
+  let sim0 = newSim cast defaultParams
+  sim1 <- ok_ "senior 10,000" (seniorDeposit cast.senior1 10000.0 sim0)
+  sim2 <- ok_ "allocate" (allocate 10000.0 sim1)
+  sim3 <- ok_ "post" (postHours cast.borrower1 6500 (at (400 * day)) sim2)
+  sim4 <- ok_ "borrow" (borrow cast.borrower1 10000.0 sim3)
+  let sim5 = warpTo (365 * day) sim4
+      lenderV = seniorValue sim5 cast.senior1
+  assertNear "12% less the curator" 3.0 (usd 11080.0) lenderV
+  sim6 <- ok_ "a first-loss tranche arrives" (flDeposit cast.junior1 1300.0 sim5)
+  assertNear "a new tranche takes nothing from them" 3.0 lenderV (seniorValue sim6 cast.senior1)
+  assertNear "first-loss at par" 2.0 firstLossCap (flValue sim6 cast.junior1)
+
+t_fly_25_whenFirstLossLeavesSeniorsKeepEverything : Script ()
+t_fly_25_whenFirstLossLeavesSeniorsKeepEverything = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "junior redeems all" (flRedeemAll cast.junior1 sim)
+  sim2 <- ok_ "settle" (settleNow sim1)
+  assertAtoms "no dust is left owing to nobody" 0.0 sim2.state.vault.firstLossCapital
+  assertAtoms "claim" 0.0 (firstLossClaim sim2)
+
+t_fly_26_dustLeftByTheLastHolderCollectsNothing : Script ()
+t_fly_26_dustLeftByTheLastHolderCollectsNothing = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  sim1 <- ok_ "repay all" (repayAll cast.borrower1 (warpTo (365 * day) sim))
+  sim2 <- ok_ "settle" (settleNow sim1)
+  sim3 <- ok_ "junior redeems all" (flRedeemAll cast.junior1 sim2)
+  check "rounding did leave dust" (sim3.state.vault.firstLossCapital > 0.0)
+  assertAtoms "but nobody is owed it" 0.0 (firstLossClaim sim3)
+  sim4 <- ok_ "settle" (settleNow sim3)
+  assertAtoms "and it goes back to the seniors" 0.0 sim4.state.vault.firstLossCapital
+
+t_fly_27_firstLossWaitsForLiquidityLikeAnyLender : Script ()
+t_fly_27_firstLossWaitsForLiquidityLikeAnyLender = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  _ <- rejected "InsufficientLiquidity" (flWithdraw cast.junior1 1.0 sim)
+  pure ()
+
+t_fly_28_firstLossGetsItsEarningsOutOnceLoansAreRepaid : Script ()
+t_fly_28_firstLossGetsItsEarningsOutOnceLoansAreRepaid = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  sim1 <- ok_ "repay all" (repayAll cast.borrower1 (warpTo (365 * day) sim))
+  (sim2, planJ) <- ok "junior redeems all" (flRedeemAll cast.junior1 sim1)
+  assertNear "junior 1,684" 3.0 (firstLossCap + usd 384.0) planJ.payout
+  (_, planL) <- ok "lender redeems all" (seniorRedeemAll cast.senior1 sim2)
+  assertNear "lender 9,396" 3.0 (seniorCap + seniorYieldYear) planL.payout
+
+t_fly_29_theNextSeniorAfterTheLastOneLeftStartsClean : Script ()
+t_fly_29_theNextSeniorAfterTheLastOneLeftStartsClean = do
+  cast <- allocateCast
+  sim <- fBook cast defaultParams
+  sim1 <- ok_ "repay all" (repayAll cast.borrower1 (warpTo (365 * day) sim))
+  sim2 <- ok_ "lender redeems all" (seniorRedeemAll cast.senior1 sim1)
+  sim3 <- ok_ "collect curator fees" (act sim2 cast.treasury (PCollectCuratorFees sim2.state.vault.curatorFeeShares))
+  assertAtoms "no senior shares" 0.0 sim3.state.vault.seniorSupply
+  let claim = firstLossClaim sim3
+  sim4 <- ok_ "newcomer deposits 1,000" (seniorDeposit cast.newcomer 1000.0 sim3)
+  assertNear "starts at par" 2.0 (usd 1000.0) (seniorValue sim4 cast.newcomer)
+  assertNear "first-loss unchanged" 2.0 claim (firstLossClaim sim4)
+  assertAtoms "hurdle restarts at WAD" 1000000000000000000.0 sim4.state.vault.hurdleIndex
+
+-- | One frozen T-FLY-30 case: inputs and the Python reference's results (atoms).
+data Fly30Case = Fly30Case with
+    loan : Int
+    elapsed : Int
+    loss : Int
+    lenderBefore : Int
+    firstLossBefore : Int
+    seniorBefore : Int
+    lenderAfter : Int
+    firstLossAfter : Int
+    seniorAfter : Int
+  deriving (Eq, Show)
+
+-- | One frozen T-FLY-31 case.
+data Fly31Case = Fly31Case with
+    loan : Int
+    elapsed : Int
+    settleFirst : Bool
+    loss : Int
+    pool : Int
+    senior : Int
+    firstLoss : Int
+  deriving (Eq, Show)
+
+-- | The Python fuzz book: F-BOOK lending `loan`, `elapsed` seconds on, a fresh 3.68 print,
+-- and (when `loss` > 0) one second later the `_loseOnLiquidation` of `loss`.
+fuzzBook : Cast -> Int -> Int -> Bool -> Int -> Script Sim
+fuzzBook cast loan elapsed settleFirst loss = do
+  unlent <- fBookUnlent cast defaultParams
+  sim1 <- ok_ "borrow" (borrowAtoms cast.borrower1 (intToAtom loan) unlent)
+  let sim2 = publish 3.68 False (warpTo elapsed sim1)
+  sim3 <- if settleFirst then ok_ "settle first" (settleNow sim2) else pure sim2
+  if loss == 0 then pure sim3
+  else fst <$> loseOnLiquidation (intToAtom loss) (warp 1 sim3)
+
+-- | Settling moves nobody's money (+-3 atoms) and a second settle moves nothing more; every
+-- number equals the Python reference.
+t_fly_30_testFuzz_settlingMovesNobodysMoney : Script ()
+t_fly_30_testFuzz_settlingMovesNobodysMoney = do
+  cast <- allocateCast
+  forA_ fly30Cases \c -> do
+    sim <- fuzzBook cast c.loan c.elapsed False c.loss
+    let lv = seniorValue sim cast.senior1
+        fl = firstLossClaim sim
+        sen = totalAssets sim
+    assertAtoms "lender before == Python" (intToAtom c.lenderBefore) lv
+    assertAtoms "first-loss before == Python" (intToAtom c.firstLossBefore) fl
+    assertAtoms "senior before == Python" (intToAtom c.seniorBefore) sen
+    sim1 <- ok_ "settle" (settleNow sim)
+    assertNear "lender" 3.0 lv (seniorValue sim1 cast.senior1)
+    assertNear "first-loss" 3.0 fl (firstLossClaim sim1)
+    assertNear "senior" 3.0 sen (totalAssets sim1)
+    assertAtoms "lender after == Python" (intToAtom c.lenderAfter) (seniorValue sim1 cast.senior1)
+    assertAtoms "first-loss after == Python" (intToAtom c.firstLossAfter) (firstLossClaim sim1)
+    assertAtoms "senior after == Python" (intToAtom c.seniorAfter) (totalAssets sim1)
+    sim2 <- ok_ "settle again" (settleNow sim1)
+    assertNear "twice changes nothing more" 3.0 fl (firstLossClaim sim2)
+
+-- | The tranches always add up to the pool, exactly; every number equals the Python reference.
+t_fly_31_testFuzz_theTranchesAlwaysAddUpToThePool : Script ()
+t_fly_31_testFuzz_theTranchesAlwaysAddUpToThePool = do
+  cast <- allocateCast
+  forA_ fly31Cases \c -> do
+    sim <- fuzzBook cast c.loan c.elapsed c.settleFirst c.loss
+    let w = wf sim
+    assertAtoms "senior + firstLoss == pool" w.pool (w.senior + w.firstLoss)
+    assertAtoms "pool == Python" (intToAtom c.pool) w.pool
+    assertAtoms "senior == Python" (intToAtom c.senior) w.senior
+    assertAtoms "firstLoss == Python" (intToAtom c.firstLoss) w.firstLoss
+
+t_fly_34_aSeniorYieldOutsideTheRangeIsRefused : Script ()
+t_fly_34_aSeniorYieldOutsideTheRangeIsRefused = do
+  _ <- rejected "InvalidYield" (validatePoolParams (defaultParams with seniorYieldBps = 0))
+  _ <- rejected "InvalidYield" (validatePoolParams (defaultParams with seniorYieldBps = 10001))
+  check "1 and 10,000 are allowed"
+    (validatePoolParams (defaultParams with seniorYieldBps = 1) == Right ()
+      && validatePoolParams (defaultParams with seniorYieldBps = 10000) == Right ())
+
+-- | The model's co-invested book: junior 975 and Labs 325 (25%) of the 1,300 first-loss.
+coinvestBook : Cast -> Script Sim
+coinvestBook cast = do
+  let sim0 = newSim cast defaultParams
+  sim1 <- ok_ "senior" (seniorDeposit cast.senior1 8700.0 sim0)
+  sim2 <- ok_ "junior" (flDeposit cast.junior1 975.0 sim1)
+  sim3 <- ok_ "fund the treasury book" (act sim2 cast.treasury (PTreasuryFund (usd 325.0)))
+  sim4 <- ok_ "co-invest" (act sim3 cast.treasury (PTreasuryCoInvest (usd 325.0)))
+  sim5 <- ok_ "allocate" (allocate 10000.0 sim4)
+  sim6 <- ok_ "post" (postHours cast.borrower1 6500 (at (400 * day)) sim5)
+  ok_ "borrow" (borrow cast.borrower1 10000.0 sim6)
+
+t_fly_35_labsEarnsItsShareOfTheFirstLossReturn : Script ()
+t_fly_35_labsEarnsItsShareOfTheFirstLossReturn = do
+  cast <- allocateCast
+  sim <- coinvestBook cast
+  let sim1 = warpTo (365 * day) sim
+  assertNear "a quarter of the 384" 3.0 (usd 325.0 + usd 96.0) (flValue sim1 cast.treasury)
+  assertNear "junior 288" 3.0 (usd 975.0 + usd 288.0) (flValue sim1 cast.junior1)
+
+t_fly_36_labsTakesItsShareOfALossToo : Script ()
+t_fly_36_labsTakesItsShareOfALossToo = do
+  cast <- allocateCast
+  sim <- coinvestBook cast
+  (sim1, _) <- loseOnLiquidation (usd 400.0) sim
+  assertNear "100 of a 400 loss" cent (usd 325.0 - usd 100.0) (flValue sim1 cast.treasury)
+
+t_fly_37_labsCannotCoInvestAheadOfTheLicence : Script ()
+t_fly_37_labsCannotCoInvestAheadOfTheLicence = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  sim2 <- ok_ "the origination fee was Labs' only cash" (act sim1 cast.treasury (PTreasuryWithdraw (usd 5.0)))
+  rej <- rejected "LicenceUnpaid" (act (warpTo (365 * day) sim2) cast.treasury (PTreasuryCoInvest (usd 1.0)))
+  assertRejMeta rej [("due", "1000000")]
+
+t_fly_38_onlyLabsCanMoveItsCoInvestment : Script ()
+t_fly_38_onlyLabsCanMoveItsCoInvestment = do
+  cast <- allocateCast
+  sim <- coinvestBook cast
+  _ <- rejected "NotTreasury" (act sim cast.junior1 (PTreasuryCoInvest 1.0))
+  _ <- rejected "NotTreasury" (act sim cast.junior1 (PTreasuryRedeemFirstLoss 1.0 (flHoldings sim cast.treasury)))
+  -- the treasury's holdings listed by somebody else
+  _ <- rejected "CashInputMismatch" (act sim cast.junior1 (PFirstLossRedeem 1.0 (flHoldings sim cast.treasury)))
+  pure ()
+
+t_fly_39_coInvestedMoneyComesBackToTheTreasury : Script ()
+t_fly_39_coInvestedMoneyComesBackToTheTreasury = do
+  cast <- allocateCast
+  let sim0 = newSim cast defaultParams
+  sim1 <- ok_ "senior" (seniorDeposit cast.senior1 8700.0 sim0)
+  sim2 <- ok_ "fund" (act sim1 cast.treasury (PTreasuryFund (usd 1000.0)))
+  sim3 <- ok_ "co-invest 1,000" (act sim2 cast.treasury (PTreasuryCoInvest (usd 1000.0)))
+  let cash = sim3.state.treasury.cash
+  sim4 <- ok_ "redeem" (act sim3 cast.treasury (PTreasuryRedeemFirstLoss (flShares sim3 cast.treasury) (flHoldings sim3 cast.treasury)))
+  assertNear "back in the treasury book" 1.0 (cash + usd 1000.0) sim4.state.treasury.cash
+  -- the model's base year: Labs' quarter of the 284 first-loss earnings is 71.00
+  book <- coinvestBook cast
+  (b1, _) <- loseOnLiquidation (floorDiv loans 100.0) (warpTo (365 * day) book)
+  b2 <- ok_ "settle" (settleNow b1)
+  let cashB = b2.state.treasury.cash
+  (b3, plan) <- ok "treasury redeems its first-loss"
+                  (act b2 cast.treasury (PTreasuryRedeemFirstLoss (flShares b2 cast.treasury) (flHoldings b2 cast.treasury)))
+  assertAtoms "no licence check on the way in" (cashB + plan.assetsOut) b3.state.treasury.cash
+  assertNear "325 + 71.00" cent (usd 325.0 + usd 71.0) plan.assetsOut
+
+-- ---------------------------------------------------------------------------------------
+-- Frozen fuzz cases (the first 20 of the Python reference's seeded runs)
+-- ---------------------------------------------------------------------------------------
+
+fly30Cases : [Fly30Case]
+fly30Cases =
+  [ Fly30Case 7332158702 77832162 1275562091 10417757021 261056811 10634909902 10417757021 261056811 10634909902
+  , Fly30Case 4039141444 707955 851806167 8709792925 448193802 8710881028 8709792925 448193802 8710881028
+  , Fly30Case 1183720414 58522345 169318339 8937240052 1130681642 8963600058 8937240052 1130681642 8963600058
+  , Fly30Case 8560505936 9536868 3608965836 6701690242 0 6701690242 6701690242 0 6701690242
+  , Fly30Case 8968669171 79487572 4905280155 7807420523 0 7807420523 7807420523 0 7807420523
+  , Fly30Case 6234597861 80358656 1890775817 9884068547 0 10015631720 9884068547 0 10015631720
+  , Fly30Case 9973119443 1588546 575191122 8735059255 744005654 8741087706 8735059255 744005654 8741087706
+  , Fly30Case 4779708963 40806246 2441228173 8300940694 0 8300940694 8300940694 0 8300940694
+  , Fly30Case 1019773358 64017255 450502877 8923572232 849497118 8948413592 8923572232 849497118 8948413592
+  , Fly30Case 4633101291 16049064 2115314474 8167626687 0 8167626687 8167626687 0 8167626687
+  , Fly30Case 1408889801 69298731 783073034 9034363960 516926940 9071515512 9034363960 516926940 9071515512
+  , Fly30Case 2760231139 72707506 38304129 9387292892 1261695863 9463658769 9387292892 1261695863 9463658769
+  , Fly30Case 1594782495 57077486 184221995 9011733482 1115777960 9046370536 9011733482 1115777960 9046370536
+  , Fly30Case 3332863392 2989105 591156734 8734117403 708843234 8737908226 8734117403 708843234 8737908226
+  , Fly30Case 2782915559 43032644 12498023 9110124030 1287501955 9155693367 9110124030 1287501955 9155693367
+  , Fly30Case 1068334489 55805791 83934901 8904175520 1216065082 8926861689 8904175520 1216065082 8926861689
+  , Fly30Case 8877758309 35323675 3803916843 7389367240 0 7389367240 7389367240 0 7389367240
+  , Fly30Case 7389787249 7273303 2158011473 8046509701 0 8046509701 8046509701 0 8046509701
+  , Fly30Case 5837237693 33202733 1223326807 9363740583 76673149 9437489537 9363740583 76673149 9437489537
+  , Fly30Case 5156005359 66112485 1393613543 9783132492 0 9903480547 9783132492 0 9903480547
+  ]
+
+fly31Cases : [Fly31Case]
+fly31Cases =
+  [ Fly31Case 7354895427 38244762 True 3676583037 7393760281 7393760281 0
+  , Fly31Case 4782502823 24342050 False 1106174912 9336808051 9142982981 193825070
+  , Fly31Case 1225791695 70738761 False 679697971 9650252502 9029950483 620302019
+  , Fly31Case 7847557192 82686140 False 4461375615 8007742408 8007742408 0
+  , Fly31Case 7493263673 44592300 True 4255567954 7015900339 7015900339 0
+  , Fly31Case 6596156163 79844922 True 2863651407 9140418491 9140418491 0
+  , Fly31Case 5658837071 23514237 False 1836047538 8670281355 8670281355 0
+  , Fly31Case 5680010375 62525315 False 1236244057 10115142709 10051386770 63755939
+  , Fly31Case 6083021472 58999278 False 2302086364 9063567662 9063567662 0
+  , Fly31Case 6290044693 60453960 False 2595509678 8851439007 8851439007 0
+  , Fly31Case 6108157439 62411549 False 433617000 11016990185 10150607203 866382982
+  , Fly31Case 2911716733 37565938 True 816618670 9599596597 9116215270 483381327
+  , Fly31Case 4894515105 2124092 False 578549306 9461010818 8739560141 721450677
+  , Fly31Case 8529790404 75180827 True 4960708935 7479461145 7479461145 0
+  , Fly31Case 4450545470 85967728 True 2735478406 8720394028 8720394028 0
+  , Fly31Case 8224172300 26247292 True 3808288109 7013105530 7013105530 0
+  , Fly31Case 1676544665 28709338 True 396715360 9786437172 8883152546 903284626
+  , Fly31Case 5851999348 70501152 True 596201517 10973709807 10269911343 703798464
+  , Fly31Case 8945453201 8557919 False 2833493487 7457809672 7457809672 0
+  , Fly31Case 4197024283 50273632 False 534478797 10268411826 9502890632 765521194
+  ]
+
+-- =======================================================================================
+-- Ledger-level rows (E1.4b)
+-- =======================================================================================
+
+-- | T-FLY-32 (ledger): the tranche can only be bound once. On Canton the two tranches are
+-- not two contracts wired together by a `bind` call (the Solidity `setTranche` that could
+-- be front-run or re-pointed): they are two share classes INSIDE one `PoolLedger`, created
+-- together by `CreatePool`, and no choice re-binds them (compile-time). After ten batches
+-- there is still exactly one PoolLedger for the pool, and every tranche holding of the pool
+-- is counted by that one ledger's vault.
+t_fly_32_theTrancheCanOnlyBeBoundOnce : Script ()
+t_fly_32_theTrancheCanOnlyBeBoundOnce = do
+  w <- tenBatchWorld
+  let pid = S.defaultPoolId
+  ls <- queryFilter @PoolLedger w.ops (\l -> l.poolId == pid)
+  S.assertEqual "exactly one PoolLedger for the pool" 1 (length ls)
+  l <- case ls of
+    [(_, l)] -> pure l
+    _ -> abort "unreachable"
+  S.assertTrue "after at least ten batches" (l.batchSeq >= 10)
+  srs <- queryFilter @TrancheHolding w.ops (\h -> h.poolId == pid && h.tranche == Senior)
+  fls <- queryFilter @TrancheHolding w.ops (\h -> h.poolId == pid && h.tranche == FirstLoss && h.generation == l.vault.flGeneration)
+  let total hs = sum (map (\(_, h) -> sharesToAtoms h.shares) hs)
+  -- the curator's fee shares are minted into seniorSupply at settle and held by the vault
+  -- itself until collected (OpCollectCuratorFees), so they are not TrancheHoldings
+  S.assertTrue "the history paid a curator fee" (l.vault.curatorFeeShares > 0.0)
+  S.assertEqual "senior holdings + curator fee shares == the ledger's seniorSupply"
+    l.vault.seniorSupply (total srs + l.vault.curatorFeeShares)
+  S.assertEqual "first-loss holdings == the ledger's flSupply" l.vault.flSupply (total fls)
+
+-- | T-FLY-33 (ledger): only the admin (the 2-of-3 governance) can bind a pool's tranches.
+-- `CreatePool` executed with one approval -> VoteThreshold; proposed by a non-member ->
+-- NotMember; neither creates anything. With the second approval the same vote binds the
+-- pool exactly once, and an executed vote cannot be replayed.
+t_fly_33_onlyTheAdminCanBindTheTranche : Script ()
+t_fly_33_onlyTheAdminCanBindTheTranche = do
+  w <- S.setupWorld Parity S.defaultParams
+  let pid = S.poolIdOf "2028Q3"
+  config <- S.poolConfigData w pid S.defaultParams
+  now <- getTime
+  let action = CreatePool with
+        config; batcher = w.batcher; issuer = w.issuer; snapshotReaders = []
+        compliance = w.compliance; launchTime = now
+      expiry = addRelTime now (days 1)
+  v1 <- S.expectOk "propose" (S.tryPropose w w.mLabs action expiry)
+  S.expectLabsErrorMeta "VoteThreshold" [("approvals", "1"), ("threshold", "2")] (S.tryExecute w w.mLabs v1)
+  -- the outsider does not observe OpsRules: with the rules disclosed it reaches the
+  -- choice, and the ledger refuses it on membership
+  rules <- S.opsRules w
+  Some rulesD <- queryDisclosure w.mLabs rules
+  S.expectLabsErrorMeta "NotMember" [("who", partyToText w.outsider)] $
+    trySubmit (actAs w.outsider <> disclose rulesD)
+      (exerciseCmd rules OpsRules_Propose with proposer = w.outsider; action; expiresAt = expiry)
+  none <- queryFilter @PoolLedger w.ops (\l -> l.poolId == pid)
+  S.assertEqual "nothing was bound" 0 (length none)
+  v2 <- S.expectOk "approve" (S.tryApprove w.mTrustee v1)
+  _ <- S.expectOk "execute" (S.tryExecute w w.mLabs v2)
+  once <- queryFilter @PoolLedger w.ops (\l -> l.poolId == pid)
+  S.assertEqual "bound exactly once" 1 (length once)
+  replay <- S.tryExecute w w.mLabs v2
+  case replay of
+    Left _ -> pure ()
+    Right _ -> abort "an executed vote was replayed"
+
+-- ---------------------------------------------------------------------------------------
+-- Liquidation losses on the ledger: standing bids (b.12)
+-- ---------------------------------------------------------------------------------------
+
+-- | F-LEND; borrower1 draws 1,850 against its 1,000 h (limit 1,932 at 3.68); then an
+-- emergency print at 1.472 (-60%). The 1,000 h are now worth 1,000 x 1.472 x 0.84 =
+-- 1,236.48, and seizing all of them repays only 1,236.48 / incentive (1.1268) = 1,097.376
+-- of the debt: the rest is bad debt, which first loss (2,000) absorbs.
+crashedBook : Script S.World
+crashedBook = do
+  w <- S.setupWorld Parity S.defaultParams
+  S.fLendOn w S.defaultPoolId
+  _ <- S.single w w.borrower1 (OpBorrow "p1" 1850.0 10.0)
+  S.advance 1
+  _ <- S.publish w 1.472 True
+  pure w
+
+-- | `who` posts a standing bid on the default pool: `legs` funding allocations of
+-- `perFill` USDCx each (sender `who`, receiver = executor = labs-ops, settleBefore =
+-- expiresAt = now + `ttl` seconds), paying at most `maxPrice` USD per seized GPU-hour,
+-- with the credential `credentialCid` (normally its own). Each leg locks the cash to
+-- labs-ops until it is executed by a fill or its window closes: the "pre-funded" part.
+postBidWith : S.World -> Party -> ContractId LabsMember -> Text -> Int -> Decimal -> Decimal -> Int -> Script (ContractId StandingBid)
+postBidWith w who credentialCid bidId legs perFill maxPrice ttl = do
+  now <- getTime
+  let expiresAt = S.plusSeconds now ttl
+  allocs <- forA [1 .. legs] \i -> do
+    inputs <- map fst <$> S.unlockedOf w who
+    let spec = AllocationSpecification with
+          settlement = SettlementInfo with
+            executor = w.ops
+            settlementRef = bidId <> "-" <> show i
+            requestedAt = now
+            allocateBefore = expiresAt
+            settleBefore = expiresAt
+            meta = emptyMetadata
+          transferLegId = "leg-" <> show i
+          transferLeg = TransferLeg with
+            sender = who; receiver = w.ops; amount = perFill; instrumentId = w.usdcx; meta = emptyMetadata
+    cid <- submit who (exerciseCmd w.usdcxRulesCid UsdcxRules_Allocate with sender = who; inputs; spec)
+    pure (toInterfaceContractId @Allocation cid)
+  submit who do
+    createCmd StandingBid with
+      liquidator = who
+      ops = w.ops
+      poolId = S.defaultPoolId
+      bidId
+      allocationCids = allocs
+      maxRepayPerFill = perFill
+      maxPricePerHour = maxPrice
+      expiresAt
+      createdAt = now
+      credentialCid
+      receiptsTo = who
+      refundPreapproval = toInterfaceContractId @AnyPreapproval (S.preapprovalOf w who)
+
+-- | `postBidWith` the bidder's own credential.
+postBid : S.World -> Party -> Text -> Int -> Decimal -> Decimal -> Int -> Script (ContractId StandingBid)
+postBid w who bidId legs perFill maxPrice ttl = do
+  cred <- S.credentialCidOf w who
+  postBidWith w who cred bidId legs perFill maxPrice ttl
+
+-- | The batch item filling bid `bidCid` against `borrower`'s position `positionId`,
+-- seizing up to `hours`.
+bidItemFor : S.World -> ContractId StandingBid -> Party -> Text -> Numeric 18 -> Script BatchItem
+bidItemFor w bidCid borrower positionId hours = do
+  opos <- S.positionOf w S.defaultPoolId borrower positionId
+  case opos of
+    Some (posCid, _) -> pure (ItemBidFill bidCid borrower posCid hours)
+    None -> abort ("no position " <> positionId)
+
+-- | All of `p`'s USDCx, locked or not.
+totalCash : S.World -> Party -> Script Decimal
+totalCash w p = (+) <$> S.cashOf w p <*> S.lockedCashOf w p
+
+-- | The default pool's state now (ledger + treasury book).
+poolStateNow : S.World -> Script PoolState
+poolStateNow w = do
+  (_, l) <- S.ledgerOf w S.defaultPoolId
+  (_, t) <- S.treasuryOf w S.defaultPoolId
+  pure (poolStateOf l t)
+
+-- | borrower1's debt on p1 now (atoms).
+debtNow : S.World -> Script Atom
+debtNow w = do
+  t <- getTime
+  st <- poolStateNow w
+  Some (_, pos) <- S.positionOf w S.defaultPoolId w.borrower1 "p1"
+  let ps = PositionState with
+        borrowShares = pos.borrowShares; collateral = hoursToAtoms pos.collateralHours
+        feePaidUpTo = pos.feePaidUpTo; lots = []
+  pure (debtOf S.defaultParams st.market ps t)
+
+-- | The rejection of an outcome, or abort.
+rejectedOf : ItemOutcome -> Script (Text, [(Text, Text)])
+rejectedOf o = case o of
+  Rejected {rejection} -> pure (rejection.errorId, rejection.meta)
+  Filled {ref} -> abort ("item " <> ref <> " was filled, expected a rejection")
+
+-- | T-FLY-11 on the LEDGER: first loss cannot run ahead of a loss. A monitor flags p1
+-- (Monitor_Flag re-checks it on the ledger), liquidator1 has a STANDING BID (two legs of
+-- 1,500), and junior1 asks to redeem all its first-loss shares. One priority batch holds
+-- both items in the ledger order: the bid fill (class Liquidation) BEFORE the exit (class
+-- FirstLossExit). The liquidation repays 1,097.376, the rest of the debt is bad debt
+-- booked in that same transaction, so the redeem pays the POST-loss value of the shares:
+-- the pre-loss value minus the bad debt (junior1 holds all of first loss), to 3 atoms.
+-- Also checked: the liquidator pays exactly `repaid` (one leg executed, the unused part
+-- refunded), receives receipts for the seized 1,000 h, keeps a bid with its second leg;
+-- seniors lose nothing; the snapshot shows the loss; the monitor retires the opportunity.
+t_fly_11l_firstLossCannotRunAheadOfALossOnTheLedger : Script ()
+t_fly_11l_firstLossCannotRunAheadOfALossOnTheLedger = do
+  w <- crashedBook
+  let pid = S.defaultPoolId
+      p = S.defaultParams
+  mcid <- monitorOf w
+  now <- getTime
+  oppCid <- S.expectOk "flag p1" (tryFlag w mcid "p1" now)
+  bidCid <- postBid w w.liquidator1 "lq1-a" 2 1500.0 1.20 86400
+  hs <- S.holdingsIn w pid w.junior1 FirstLoss
+  let jShares = sum (map (\(_, h) -> h.shares) hs)
+  redeemCid <- S.submitIntent w w.junior1 "fly11-redeem" (OpFirstLossRedeem jShares (map fst hs))
+  (_, redeemItem) <- S.intentItemIn w pid redeemCid
+  bid <- bidItemFor w bidCid w.borrower1 "p1" 1000.0
+  -- what everything is worth at batch time, BEFORE the batch
+  t <- getTime
+  st0 <- poolStateNow w
+  debt0 <- debtNow w
+  s1 <- S.sharesIn w pid w.senior1 Senior
+  let jValue0 = firstLossValueOf p st0 t (sharesToAtoms jShares)
+      senior0 = seniorValueOf p st0 t (sharesToAtoms s1)
+  cash0 <- totalCash w w.liquidator1
+  r <- S.expectOk "priority batch" (S.tryBatchArgs w pid =<< S.batchArgsIn w pid Strict [bid, redeemItem])
+  S.checkReserve w
+  (liq, red) <- case r.outcomes of
+    [o1, o2] -> do
+      S.assertEqual "the bid fills first" "bid:lq1-a" (outcomeRef o1)
+      (,) <$> S.filledOf o1 <*> S.filledOf o2
+    os -> abort ("expected two outcomes, got " <> show (length os))
+  -- the liquidation: all 1,000 h seized, 1,097.376 repaid, the rest is bad debt
+  S.assertAtoms "seized 1,000 h" (hoursToAtoms 1000.0) liq.seizedHourAtoms 0.0
+  S.assertAtoms "repaid 1,097.376" (usdToAtoms 1097.376) liq.repaid 2.0
+  S.assertEqual "bad debt = debt - repaid" (debt0 - liq.repaid) liq.badDebt
+  S.assertTrue "a real loss" (liq.badDebt > usdToAtoms 700.0)
+  (_, l1) <- S.ledgerOf w pid
+  S.assertEqual "bad debt booked in this transaction" liq.badDebt l1.market.badDebtTotal
+  -- the redeem got the post-loss value
+  S.assertAtoms "redeem = pre-loss value - bad debt" (jValue0 - liq.badDebt) red.assetsOut 3.0
+  jLeft <- S.holdingsIn w pid w.junior1 FirstLoss
+  S.assertEqual "junior1 is out" 0 (length jLeft)
+  -- seniors lost nothing
+  st1 <- poolStateNow w
+  S.assertAtoms "senior1 unaffected" senior0 (seniorValueOf p st1 t (sharesToAtoms s1)) 3.0
+  -- the liquidator: paid exactly `repaid`, owns the seized hours, keeps the second leg
+  cash1 <- totalCash w w.liquidator1
+  S.assertEqual "liquidator pays exactly repaid" (atomsToUsd liq.repaid) (cash0 - cash1)
+  rcs <- forA liq.createdReceipts \c -> do
+    Some rc <- queryContractId w.liquidator1 c
+    pure rc
+  S.assertTrue "receipts belong to the liquidator" (all (\rc -> rc.owner == w.liquidator1) rcs)
+  S.assertEqual "1,000 h of receipts" 1000.0 (sum (map (\rc -> rc.gpuHours) rcs))
+  bids <- query @StandingBid w.liquidator1
+  case bids of
+    [(_, b)] -> do
+      S.assertEqual "same bid" "lq1-a" b.bidId
+      S.assertEqual "one leg left" 1 (length b.allocationCids)
+    _ -> abort ("expected one remaining bid, found " <> show (length bids))
+  -- the snapshot already shows the loss (T-FLY-10)
+  [(_, snap)] <- query @PoolSnapshot w.ops
+  S.assertEqual "snapshot seq" l1.batchSeq snap.batchSeq
+  S.assertEqual "snapshot bad debt" liq.badDebt snap.badDebtTotal
+  -- the monitor retires the opportunity
+  submit w.monitor (exerciseCmd oppCid Opportunity_Expire)
+  gone <- queryContractId w.monitor oppCid
+  S.assertTrue "opportunity retired" (gone == (None : Optional LiquidationOpportunity))
+
+-- | b.12 standing-bid rules (extra rows, no c.2 id): one Lenient priority batch with three
+-- bids in posting order. liquidator1's bid is too cheap (1.00 per hour < 1.0974 per hour
+-- paid) -> soft SlippageExceeded (reason pricePerHour), untouched; the Labs desk's backstop
+-- (up to 2.00 per hour) fills 500 h; an outsider's bid that borrows liquidator1's
+-- credential -> soft NotEligible. Items out of posting order -> BatchOrderViolation. A
+-- second batch fills the desk's last leg on the other 500 h: the collateral is gone and the
+-- remaining debt becomes bad debt in that transaction, and the exhausted bid disappears.
+-- After expiry liquidator1's bid is refused (IntentExpired, reason bidExpired) and the
+-- liquidator cancels it.
+t_liq_01_standingBidsPriceLimitEligibilityExpiryAndTheDeskBackstop : Script ()
+t_liq_01_standingBidsPriceLimitEligibilityExpiryAndTheDeskBackstop = do
+  w <- crashedBook
+  let pid = S.defaultPoolId
+  cheap <- postBid w w.liquidator1 "lq1-cheap" 1 1500.0 1.00 86400
+  S.advance 1
+  desk <- postBid w w.desk "desk-backstop" 2 1500.0 2.00 (3 * 86400)
+  S.advance 1
+  _ <- S.mintTo w w.outsider 2000.0
+  borrowed <- S.credentialCidOf w w.liquidator1
+  rogue <- postBidWith w w.outsider borrowed "outsider" 1 1500.0 2.00 86400
+  bCheap <- bidItemFor w cheap w.borrower1 "p1" 500.0
+  bDesk <- bidItemFor w desk w.borrower1 "p1" 500.0
+  bRogue <- bidItemFor w rogue w.borrower1 "p1" 500.0
+  _ <- S.expectLabsError "BatchOrderViolation" (S.tryBatchArgs w pid =<< S.batchArgsIn w pid Lenient [bDesk, bCheap, bRogue])
+  deskCash0 <- totalCash w w.desk
+  r <- S.expectOk "priority batch" (S.tryBatchArgs w pid =<< S.batchArgsIn w pid Lenient [bCheap, bDesk, bRogue])
+  S.checkReserve w
+  (fill, rej1, rej3) <- case r.outcomes of
+    [o1, o2, o3] -> do
+      S.assertEqual "order" ["bid:lq1-cheap", "bid:desk-backstop", "bid:outsider"] (map outcomeRef [o1, o2, o3])
+      (,,) <$> S.filledOf o2 <*> rejectedOf o1 <*> rejectedOf o3
+    os -> abort ("expected three outcomes, got " <> show (length os))
+  S.assertEqual "cheap bid: SlippageExceeded" (labsId "SlippageExceeded") (fst rej1)
+  S.assertEqual "cheap bid: price per hour" (Some "pricePerHour") (lookup "reason" (snd rej1))
+  S.assertEqual "borrowed credential: NotEligible" (labsId "NotEligible") (fst rej3)
+  S.assertAtoms "desk seized 500 h" (hoursToAtoms 500.0) fill.seizedHourAtoms 0.0
+  S.assertAtoms "desk repaid 548.688" (usdToAtoms 548.688) fill.repaid 2.0
+  S.assertEqual "no bad debt while collateral is left" 0.0 fill.badDebt
+  deskCash1 <- totalCash w w.desk
+  S.assertEqual "the desk pays exactly repaid" (atomsToUsd fill.repaid) (deskCash0 - deskCash1)
+  Some cheapStill <- queryContractId w.liquidator1 cheap
+  S.assertEqual "the refused bid is untouched" 1 (length cheapStill.allocationCids)
+  -- the backstop's second (last) leg takes the rest: bad debt now
+  [(desk2, _)] <- query @StandingBid w.desk
+  debt <- debtNow w
+  bDesk2 <- bidItemFor w desk2 w.borrower1 "p1" 500.0
+  r2 <- S.expectOk "backstop batch" (S.tryBatchArgs w pid =<< S.batchArgsIn w pid Strict [bDesk2])
+  S.checkReserve w
+  fill2 <- case r2.outcomes of
+    [o] -> S.filledOf o
+    os -> abort ("expected one outcome, got " <> show (length os))
+  S.assertTrue "bad debt booked" (fill2.badDebt > 0.0)
+  S.assertEqual "repaid + bad debt = the debt" debt (fill2.repaid + fill2.badDebt)
+  Some (_, p1) <- S.positionOf w pid w.borrower1 "p1"
+  S.assertEqual "p1 has no collateral left" 0.0 p1.collateralHours
+  S.assertEqual "p1 has no debt left" 0.0 p1.borrowShares
+  deskBids <- query @StandingBid w.desk
+  S.assertEqual "the exhausted backstop is gone" 0 (length deskBids)
+  -- expiry, then the liquidator withdraws its bid
+  S.advance 86400
+  bCheap2 <- bidItemFor w cheap w.borrower1 "p1" 1.0
+  r3 <- S.expectOk "late batch" (S.tryBatchArgs w pid =<< S.batchArgsIn w pid Lenient [bCheap2])
+  (eid, meta) <- case r3.outcomes of
+    [o] -> rejectedOf o
+    os -> abort ("expected one outcome, got " <> show (length os))
+  S.assertEqual "expired bid" (labsId "IntentExpired") eid
+  S.assertEqual "reason bidExpired" (Some "bidExpired") (lookup "reason" meta)
+  submit w.liquidator1 (exerciseCmd cheap StandingBid_Cancel)
+  left <- query @StandingBid w.liquidator1
+  S.assertEqual "bid withdrawn" 0 (length left)
+
+-- | T-FLY-13/14/15/17 on the LEDGER, with the stale-holding burn (b.9.10 housekeeping).
+-- A thin first loss (100) under 10,000 of seniors; borrower1 draws 1,850 on 1,000 h, the
+-- price crashes 60% and liquidator1 liquidates all of p1 (an `OpLiquidate` intent). The
+-- bad debt (about 752.6) is booked in the liquidation transaction: first loss is wiped
+-- (claim 0) and seniors take the rest. `anyone` clears the worthless generation
+-- (flGeneration 1, flSupply 0) without moving the seniors' value; the batcher burns the
+-- stale generation-0 holdings (`HkBurnStale`); and new first-loss money starts at par.
+t_fly_15l_aWipedOutTrancheIsClearedAndRestartsOnTheLedger : Script ()
+t_fly_15l_aWipedOutTrancheIsClearedAndRestartsOnTheLedger = do
+  w <- S.setupWorld Parity S.defaultParams
+  let pid = S.defaultPoolId
+      p = S.defaultParams
+  _ <- S.single w w.senior1 (OpSeniorDeposit 10000.0)
+  _ <- S.single w w.junior1 (OpFirstLossDeposit 100.0)
+  _ <- S.single w w.curator (OpCuratorAllocate 10100.0)
+  rc <- S.mintReceipt w w.host1 1000 (30 * 86400)
+  rc' <- S.transferReceipt w rc w.host1 w.borrower1
+  _ <- S.single w w.borrower1 (OpPostCollateral "p1" [rc'])
+  _ <- S.single w w.borrower1 (OpBorrow "p1" 1850.0 10.0)
+  S.advance 1
+  _ <- S.publish w 1.472 True
+  t0 <- getTime
+  st0 <- poolStateNow w
+  s1 <- sharesToAtoms <$> S.sharesIn w pid w.senior1 Senior
+  let senior0 = seniorValueOf p st0 t0 s1
+      fl0 = (waterfall p st0 t0).firstLoss
+  liq <- S.single w w.liquidator1 (OpLiquidate w.borrower1 "p1" 1000.0 1500.0)
+  S.assertTrue "the loss exceeds first loss" (liq.badDebt > fl0)
+  -- T-FLY-13: first loss is wiped, seniors take the rest, in the liquidation transaction
+  st1 <- poolStateNow w
+  let wf1 = waterfall p st1 t0
+      senior1 = seniorValueOf p st1 t0 s1
+  S.assertEqual "first loss wiped" 0.0 wf1.firstLoss
+  S.assertAtoms "seniors lose bad debt - first loss" (senior0 - (liq.badDebt - fl0)) senior1 3.0
+  S.assertEqual "badDebtCovered booked at settle, not yet" st0.vault.badDebtCovered st1.vault.badDebtCovered
+  -- T-FLY-15: anyone clears the worthless generation; T-FLY-17: seniors do not move
+  _ <- S.single w w.anyone OpClearWorthless
+  (_, l2) <- S.ledgerOf w pid
+  S.assertEqual "flGeneration 1" 1 l2.vault.flGeneration
+  S.assertEqual "flSupply 0" 0.0 l2.vault.flSupply
+  st2 <- poolStateNow w
+  S.assertAtoms "clearing moves no loss onto seniors" senior1 (seniorValueOf p st2 t0 s1) 0.0
+  -- the batcher burns the stale generation-0 holdings
+  stale <- S.holdingsIn w pid w.junior1 FirstLoss
+  S.assertTrue "junior1 still holds generation-0 shares" (not (null stale) && all (\(_, h) -> h.generation == 0) stale)
+  args <- S.batchArgsIn w pid Strict [ItemHousekeeping (HkBurnStale (map fst stale))]
+  _ <- S.expectOk "burn stale holdings" (S.tryBatchArgs w pid args)
+  S.checkReserve w
+  gone <- S.holdingsIn w pid w.junior1 FirstLoss
+  S.assertEqual "stale holdings burned" 0 (length gone)
+  -- T-FLY-14: new first-loss money does not inherit the old loss
+  _ <- S.single w w.junior1 (OpFirstLossDeposit 1000.0)
+  t3 <- getTime
+  st3 <- poolStateNow w
+  j <- sharesToAtoms <$> S.sharesIn w pid w.junior1 FirstLoss
+  S.assertAtoms "new first loss at par" (usdToAtoms 1000.0) (firstLossValueOf p st3 t3 j) 1.0
+  fresh <- S.holdingsIn w pid w.junior1 FirstLoss
+  S.assertTrue "new holdings are generation 1" (all (\(_, h) -> h.generation == 1) fresh)

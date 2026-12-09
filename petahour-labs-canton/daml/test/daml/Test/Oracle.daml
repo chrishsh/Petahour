@@ -1,0 +1,562 @@
+-- | T-ORA (BUILD_SPEC c.2), the part that needs only the Petahour core stub: the TCPI feed
+-- (`Petahour.Oracle.TcpiFeed`) and its 2-of-3 secp256k1 publish checks 1-7.
+--
+-- Port of the Solidity `TCPITest` (8 tests) plus the Canton-specific additions (6).
+--
+-- Canton / Daml concepts exercised here:
+--   * The feed is an immutable contract. `TcpiFeed_Publish` is a *consuming* choice: it
+--     archives the feed and creates its successor together with a `TcpiRound` contract in
+--     ONE atomic transaction. "latestRoundData()" is therefore a contract lookup, and the
+--     round contract is the permanent audit record (sigs, keyset, inputsHash).
+--   * Signature verification runs *on the ledger*: `DA.Crypto.Text.secp256k1` checks DER
+--     signatures against SPKI public keys inside the choice (and again in the `ensure` of
+--     `TcpiRound`), so even the publisher cannot create a round without a quorum (T-ORA-13).
+--   * The choice never calls `getTime`. It bounds the signed `asOf` against ledger time with
+--     `isLedgerTimeGE`, which Canton evaluates against the transaction's ledger time.
+--   * Static time: the IDE ledger's clock moves only with `advance`, so the boundary tests
+--     (3,600 s / 3,599 s) are exact.
+--
+-- The Labs adapter (`Labs.Oracle`, BUILD_SPEC b.7) is tested at the end of the module:
+-- T-ORA-07 (price scaling), T-ORA-08 (2-day fail-closed staleness, on an explicit `now`
+-- AND on ledger time), T-ORA-12 (keyset rotation through a `SetOracleConfig` vote) and
+-- extras x2-x4 (a non-reader quotes through EXPLICIT DISCLOSURE; the emergency flag comes
+-- from the round contract; bad inputs and config bounds fail closed).
+-- Still elsewhere: the borrow half of T-ORA-08 ("a borrow fails with the same id") needs
+-- the pool and lands with the lending stage.
+module Test.Oracle where
+
+import Daml.Script
+import DA.Action (when)
+import DA.Foldable (forA_)
+import DA.Crypto.Text (toHex)
+
+import Petahour.Crypto
+import Petahour.Oracle
+import qualified Labs.Crypto as LC
+import Labs.Errors (Rejection(..))
+import Labs.Governance (OpsAction(..), OpsResult(..))
+import Labs.Oracle
+import Test.Setup
+import Test.Vectors
+
+-- ---------------------------------------------------------------------------------------
+-- Local helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | A 3.68 print for `day` at the current static time, keys 0 and 2. (A function, not a
+-- bare `Script` value: `dpm test` runs every top-level `Script` value as a test.)
+printNow : Int -> Script PrintArgs
+printNow day = do
+  now <- getTime
+  pure (defaultPrint day now 3.68)
+
+-- | A round contract as the publisher sees it.
+fetchRound : World -> ContractId TcpiRound -> Script TcpiRound
+fetchRound w cid = do
+  o <- queryContractId w.petahourOracle cid
+  case o of
+    Some r -> pure r
+    None -> abort "round not visible to the publisher"
+
+-- | The fields of a vector case, if it is a TCPI case.
+tcpiFieldsOfCase : SigCase -> TcpiFields
+tcpiFieldsOfCase c = case c.fields of
+  TcpiSig f -> f
+  AttSig _ -> error ("not a TCPI case: " <> c.name)
+
+-- ---------------------------------------------------------------------------------------
+-- T-ORA-01 .. 06 (Solidity TCPITest)
+-- ---------------------------------------------------------------------------------------
+
+-- | T-ORA-01: after setup the feed looks like Chainlink's `latestRoundData()`:
+-- roundId 1, day 1, answer 3.68000000, asOf = start; the round stores sigs and keyset.
+t_ora_01_feedMatchesChainlinkShape : Script ()
+t_ora_01_feedMatchesChainlinkShape = script do
+  w <- setupBase ""
+  (_, feed) <- currentFeed w
+  case feed.latest of
+    None -> abort "feed has no latest round"
+    Some l -> do
+      assertEqual "roundId" 1 l.roundId
+      assertEqual "day" 1 l.day
+      assertEqual "answer" 3.68 l.answer
+      assertEqual "answer as 8-dp text (Solidity decimals = 8)" "3.68000000" (showFixed8 l.answer)
+      assertEqual "asOf" start l.asOf
+      r <- fetchRound w l.roundCid
+      assertEqual "round keyset" vectorKeyset r.keyset
+      assertEqual "round signer indexes" [0, 2] (map fst r.sigs)
+      assertEqual "round inputsHash" goldenInputsHash r.inputsHash
+      assertEqual "round methodologyHash" goldenMethodologyHash r.methodologyHash
+      assertTrue "stored quorum re-verifies" (quorumOk (toHex (tcpiMessage r)) r.sigs r.keyset)
+      -- The canonical message of the day-1 print is the c.3 golden (sha256 06de0215...).
+      assertEqual "message sha256 (c.3 golden)" goldenTcpiSha256 (sha256Text (tcpiMessage r))
+
+-- | T-ORA-02: a publish needs a 2-of-3 quorum in strictly ascending signer order.
+t_ora_02_publishNeedsQuorum : Script ()
+t_ora_02_publishNeedsQuorum = script do
+  w <- setupBase ""
+  advance 86400
+  a <- printNow 2
+  s0 <- signTextAs 0 (printMessage w a)
+  s1 <- signTextAs 1 (printMessage w a)
+  s2 <- signTextAs 2 (printMessage w a)
+  -- one signature
+  fs1 <- expectLabsError "QuorumNotMet" (tryPublishSigned w a [(0, s0)])
+  assertMeta fs1 [("signatures", "1"), ("threshold", "2")]
+  -- descending order
+  _ <- expectLabsError "QuorumNotMet" (tryPublishSigned w a [(2, s2), (0, s0)])
+  -- duplicate index (the same signer twice is not a quorum)
+  _ <- expectLabsError "QuorumNotMet" (tryPublishSigned w a [(0, s0), (0, s0)])
+  -- a valid signature under the wrong index
+  _ <- expectLabsError "QuorumNotMet" (tryPublishSigned w a [(0, s0), (1, s2)])
+  -- 2 valid -> ok
+  _ <- expectOk "two signatures" (tryPublishSigned w a [(0, s0), (1, s1)])
+  -- 3 valid -> ok (next day)
+  advance 86400
+  now <- getTime
+  let a3 = defaultPrint 3 now 3.68
+  t0 <- signTextAs 0 (printMessage w a3)
+  t1 <- signTextAs 1 (printMessage w a3)
+  t2 <- signTextAs 2 (printMessage w a3)
+  _ <- expectOk "three signatures" (tryPublishSigned w a3 [(0, t0), (1, t1), (2, t2)])
+  (_, feed) <- currentFeed w
+  assertEqual "roundId after two more prints" (Some 3) ((.roundId) <$> feed.latest)
+
+-- | T-ORA-03: the inputsHash is part of the signed message and is stored on the round.
+t_ora_03_inputsHashIsSignedAndStored : Script ()
+t_ora_03_inputsHashIsSignedAndStored = script do
+  w <- setupBase ""
+  advance 86400
+  a <- printNow 2
+  sigs <- signPrint w a
+  let altered = a with inputsHash = keccak256Text "some other trades"
+  _ <- expectLabsError "QuorumNotMet" (tryPublishSigned w altered sigs)
+  (_, roundCid) <- expectOk "untampered" (tryPublishSigned w a sigs)
+  r <- fetchRound w roundCid
+  assertEqual "stored inputsHash == signed" a.inputsHash r.inputsHash
+  assertEqual "stored sigs == submitted" sigs r.sigs
+
+-- | T-ORA-04: the day must increase (replay protection).
+t_ora_04_dayMustIncrease : Script ()
+t_ora_04_dayMustIncrease = script do
+  w <- setupBase ""
+  advance 3600
+  now <- getTime
+  expectLabsErrorMeta "DayNotIncreasing" [("last", "1"), ("got", "1")]
+    (tryPublish w (defaultPrint 1 now 3.68))
+
+-- | T-ORA-05: a move above 25 % is blocked unless the quorum flags an emergency.
+-- 3.68 -> 1.472 is a 60 % move: bps = floor(2.208 * 10000 / 3.68) = 6000.
+t_ora_05_largeMoveBlockedUnlessEmergency : Script ()
+t_ora_05_largeMoveBlockedUnlessEmergency = script do
+  w <- setupBase ""
+  advance 86400
+  now <- getTime
+  let crash = defaultPrint 2 now 1.472
+  expectLabsErrorMeta "DeviationTooLarge" [("bps", "6000")] (tryPublish w crash)
+  assertEqual "deviationBps 3.68 -> 1.472" 6000 (deviationBps 3.68 1.472)
+  assertEqual "deviationBps at the limit (+25 %)" 2500 (deviationBps 3.68 4.6)
+  _ <- expectOk "emergency print" (tryPublish w (crash with emergency = True))
+  (_, feed) <- currentFeed w
+  assertEqual "latest answer" (Some 1.472) ((.answer) <$> feed.latest)
+
+-- | T-ORA-06: a non-positive answer is rejected before anything else.
+t_ora_06_nonPositiveRejected : Script ()
+t_ora_06_nonPositiveRejected = script do
+  w <- setupBase ""
+  advance 86400
+  now <- getTime
+  _ <- expectLabsError "NonPositive" (tryPublish w (defaultPrint 2 now 0.0))
+  _ <- expectLabsError "NonPositive" (tryPublish w (defaultPrint 2 now (-1.0)))
+  pure ()
+
+-- ---------------------------------------------------------------------------------------
+-- T-ORA-09 .. 11, 13, 14 (Canton additions)
+-- ---------------------------------------------------------------------------------------
+
+-- | T-ORA-09: the signed asOf must increase too (a new day with an old timestamp fails).
+t_ora_09_asOfMustIncrease : Script ()
+t_ora_09_asOfMustIncrease = script do
+  w <- setupBase ""
+  -- static time is still `start`; day 2 with asOf == last asOf
+  _ <- expectLabsError "AsOfNotIncreasing" (tryPublish w (defaultPrint 2 start 3.68))
+  _ <- expectLabsError "AsOfNotIncreasing" (tryPublish w (defaultPrint 2 (plusSeconds start (-1)) 3.68))
+  pure ()
+
+-- | T-ORA-10: asOf later than ledger time is rejected (`isLedgerTimeGE asOf` is False).
+t_ora_10_futureAsOfRejected : Script ()
+t_ora_10_futureAsOfRejected = script do
+  w <- setupBase ""
+  advance 86400
+  now <- getTime
+  _ <- expectLabsError "FutureAsOf" (tryPublish w (defaultPrint 2 (plusSeconds now 1) 3.68))
+  _ <- expectOk "asOf == now" (tryPublish w (defaultPrint 2 now 3.68))
+  pure ()
+
+-- | T-ORA-11: a print older than one hour at submission is stale.
+-- Rule: ledgerTime >= asOf + 3,600 s -> StaleSubmission. So now - 3,600 fails and
+-- now - 3,599 passes.
+t_ora_11_staleSubmissionRejected : Script ()
+t_ora_11_staleSubmissionRejected = script do
+  w <- setupBase ""
+  advance 86400
+  now <- getTime
+  _ <- expectLabsError "StaleSubmission" (tryPublish w (defaultPrint 2 (plusSeconds now (-3600)) 3.68))
+  _ <- expectOk "now - 3,599 s" (tryPublish w (defaultPrint 2 (plusSeconds now (-3599)) 3.68))
+  pure ()
+
+-- | T-ORA-13: a round with one valid signature cannot exist on the ledger, even if the
+-- publisher (its only signatory) creates it directly: the template's `ensure` re-verifies
+-- the quorum. A properly signed round, by contrast, can be created.
+t_ora_13_forgedRoundCannotExist : Script ()
+t_ora_13_forgedRoundCannotExist = script do
+  w <- setupBase ""
+  advance 86400
+  a <- printNow 2
+  sigs <- signPrint w a
+  let roundOf ss = TcpiRound with
+        publisher = w.petahourOracle
+        readers = []
+        keyset = w.keyset
+        universeId = harnessUniverseId
+        indexId = tcpiIndexId
+        roundId = 99
+        day = a.day
+        asOf = a.asOf
+        answer = a.answer
+        volumeGpuHours = a.volumeGpuHours
+        methodologyHash = a.methodologyHash
+        inputsHash = a.inputsHash
+        emergency = a.emergency
+        sigs = ss
+  expectPreconditionFailure "one signature" (trySubmit w.petahourOracle (createCmd (roundOf (take 1 sigs))))
+  expectPreconditionFailure "no signature" (trySubmit w.petahourOracle (createCmd (roundOf [])))
+  _ <- expectOk "two signatures" (trySubmit w.petahourOracle (createCmd (roundOf sigs)))
+  pure ()
+
+-- | T-ORA-14: every Python-signed case of `tcpi_vectors.json` gives the expected result in
+-- Daml (cross-language check of the canonical message, SHA-256 and secp256k1 DER/SPKI).
+-- Each case is checked twice: purely (`quorumOk`) and by the ledger (creating a
+-- `TcpiRound`, whose `ensure` runs the same check).
+--
+-- Observed `high_s` behaviour (expect "either"): Daml's `secp256k1` ACCEPTS the high-S
+-- twin of a valid signature (no low-S normalisation; SDK 3.7.5). This test pins that
+-- observation, so an SDK change would show up here. Production and mock signers emit low-S.
+t_ora_14_pythonSignedVectorsVerify : Script ()
+t_ora_14_pythonSignedVectorsVerify = script do
+  w <- setupBase ""
+  assertEqual "vector keyset == harness keyset" vectorKeyset w.keyset
+  assertEqual "keyset hash (c.3 golden)" vectorKeysetHash (keysetHash vectorKeyset)
+  assertTrue "at least 10 TCPI cases" (length tcpiCases >= 10)
+  forA_ tcpiCases \c -> do
+    let f = tcpiFieldsOfCase c
+        msg = tcpiMessageOf f vectorKeyset
+        ok = quorumOk (toHex msg) c.sigs vectorKeyset
+    assertEqual (c.name <> ": canonical message") c.message msg
+    assertEqual (c.name <> ": message sha256") c.msgSha256 (sha256Text msg)
+    let roundC = TcpiRound with
+          publisher = w.petahourOracle
+          readers = []
+          keyset = vectorKeyset
+          universeId = f.universeId
+          indexId = f.indexId
+          roundId = 1
+          day = f.day
+          asOf = f.asOf
+          answer = f.answer
+          volumeGpuHours = f.volumeGpuHours
+          methodologyHash = f.methodologyHash
+          inputsHash = f.inputsHash
+          emergency = f.emergency
+          sigs = c.sigs
+    ledger <- trySubmit w.petahourOracle (createCmd roundC)
+    let ledgerOk = either (const False) (const True) ledger
+    assertEqual (c.name <> ": ledger verdict == pure verdict") ok ledgerOk
+    case c.expect of
+      "ok" -> assertTrue (c.name <> ": expected ok") ok
+      "either" -> do
+        debug (c.name <> ": secp256k1 verdict = " <> show ok)
+        when (c.name == "high_s") $ assertTrue "high_s accepted (observed SDK 3.7.5 behaviour)" ok
+      e | e == "labs/QuorumNotMet" -> assertTrue (c.name <> ": expected QuorumNotMet") (not ok)
+        | otherwise -> abort (c.name <> ": unknown expectation " <> e)
+  -- The high-S case is the low-S signature with S replaced by n - S, so it differs.
+  let highS = [c | c <- tcpiCases, c.name == "high_s"]
+  assertEqual "exactly one high_s case" 1 (length highS)
+  forA_ highS \c -> assertTrue "high_s sigs are DER" (all (isDerHex . snd) c.sigs && not (null c.sigs))
+
+-- ---------------------------------------------------------------------------------------
+-- Extra (no c.2 id): the cross-ledger EIP-712 vector (ADR-001 3.1 item 8, c.3
+-- `eip712_vector.json`). The EVM PoC's `TCPIOracle` accepts a print when the federation
+-- signed its EIP-712 digest. `Labs.Crypto` rebuilds that digest with `keccak256` and checks
+-- the same signatures with `secp256k1WithEcdsaOnly`, which verifies a ready 32-byte digest
+-- (Daml has no `ecrecover`, so the keys come from the keyset's SPKI entries instead).
+-- ---------------------------------------------------------------------------------------
+
+-- | The Python-built EIP-712 domain separator, struct hash and digest reproduce byte for
+-- byte in Daml, and the federation's signatures over the digest form a quorum.
+t_ora_x1_eip712VectorMatchesPython : Script ()
+t_ora_x1_eip712VectorMatchesPython = script do
+  let c = eip712Case
+      dom = LC.tcpiEip712Domain c.verifyingContract
+  assertEqual "chain id of the vector" 31337 c.chainId
+  assertEqual "domainSeparator" c.domainSeparator (LC.eip712DomainSeparator dom)
+  assertEqual "structHash" c.structHash (LC.tcpiPublishStructHash c.fields)
+  assertEqual "digest" c.digest (LC.tcpiEip712Digest dom c.fields)
+  assertTrue "2-of-3 quorum over the EIP-712 digest" (LC.quorumOkDigest c.digest c.sigs vectorKeyset)
+  assertTrue "one signature is not a quorum"
+    (not (LC.quorumOkDigest c.digest (take 1 c.sigs) vectorKeyset))
+  -- Any change to a signed field changes the digest, so the same signatures stop verifying.
+  let flipped = (c.fields) with emergency = not c.fields.emergency
+      otherDigest = LC.tcpiEip712Digest dom flipped
+  assertTrue "flipped field -> different digest" (otherDigest /= c.digest)
+  assertTrue "flipped field -> no quorum" (not (LC.quorumOkDigest otherDigest c.sigs vectorKeyset))
+
+-- ---------------------------------------------------------------------------------------
+-- The Labs adapter `Labs.Oracle` (BUILD_SPEC b.7): T-ORA-07, 08, 12 and extras x2-x4
+-- ---------------------------------------------------------------------------------------
+--
+-- Two ways to ask for a quote:
+--   * `quotePure cfg keyset latest now`: a pure function of its inputs (no ledger access),
+--     so the boundaries are exact and easy to read;
+--   * `fetchQuote feedCid cfg now`: an `Update`. It FETCHES the feed and the round
+--     contracts and asks the LEDGER whether the print is still fresh (`isLedgerTimeLE`).
+--     A script cannot run an `Update` directly, so the test-only probes below wrap it in
+--     a choice.
+-- Two ledger rules decide who can quote (both shown by x2):
+--   * VISIBILITY: the submitter must know the feed and the round, as one of the feed's
+--     `readers` (an observer) or because the submission DISCLOSES both contracts;
+--   * AUTHORITY: Daml lets a `fetch` run only if at least one STAKEHOLDER of the fetched
+--     contract (its signatory or an observer) is among the transaction's authorizers.
+--     Disclosure gives visibility, not authority. A user's quote therefore runs inside a
+--     choice of a contract that labs-ops (a feed reader) signed: in production the pool;
+--     here `OpsQuoteProbe`.
+
+-- | Test-only probe: runs the adapter inside a transaction as `reader` (its only
+-- signatory, so creating one needs nobody else's consent). Works for a feed reader; for
+-- anyone else the fetch lacks a stakeholder's authority (see x2).
+template QuoteProbe
+  with
+    reader : Party
+  where
+    signatory reader
+
+    -- Nonconsuming: one probe can quote many times. The config is passed BY VALUE here
+    -- to keep the probe small; the lending choices fetch the ops-signed config instead.
+    nonconsuming choice QuoteProbe_Quote : Either Rejection Quote
+      with
+        feedCid : ContractId TcpiFeed
+        cfg : OracleConfig
+        now : Time
+      controller reader
+      do fetchQuote feedCid cfg now
+
+-- | Test-only probe in the shape of a pool: signed by labs-ops, exercised by a `user`.
+-- Inside the choice the authorizers are {ops (signatory), user (controller)}; ops is a
+-- feed reader, so the adapter's fetches are authorized even though the user is not a
+-- stakeholder of the feed. The user still needs the feed and round DISCLOSED to submit.
+template OpsQuoteProbe
+  with
+    ops : Party
+    user : Party
+  where
+    signatory ops
+    observer user
+
+    nonconsuming choice OpsQuoteProbe_Quote : Either Rejection Quote
+      with
+        feedCid : ContractId TcpiFeed
+        cfg : OracleConfig
+        now : Time
+      controller user
+      do fetchQuote feedCid cfg now
+
+-- | A `Left` rejection with the expected id (`labs/<name>`); returned for meta checks.
+expectRejection : Text -> Either Rejection a -> Script Rejection
+expectRejection name r = case r of
+  Left rej -> do
+    assertEqual "rejection id" ("labs/" <> name) rej.errorId
+    pure rej
+  Right _ -> abort ("expected labs/" <> name <> ", got a quote")
+
+-- | Every (key, value) of `expected` is in the rejection's metadata.
+assertRejectionMeta : Rejection -> [(Text, Text)] -> Script ()
+assertRejectionMeta rej expected = forA_ expected \(k, v) ->
+  assertEqual ("meta " <> k) (Some v) (lookup k rej.meta)
+
+-- | The `Right` quote, or abort with the rejection.
+expectQuote : Text -> Either Rejection Quote -> Script Quote
+expectQuote what r = case r of
+  Right q -> pure q
+  Left rej -> abort (what <> ": " <> show rej)
+
+-- | Quote through a fresh probe as `reader`, with explicit disclosures (may be empty).
+probeQuote : Party -> [Disclosure] -> ContractId TcpiFeed -> OracleConfig -> Time -> Script (Either SubmitError (Either Rejection Quote))
+probeQuote reader ds feedCid cfg now = do
+  probe <- submit reader (createCmd QuoteProbe with reader)
+  trySubmit (actAs reader <> discloseMany ds) (exerciseCmd probe QuoteProbe_Quote with feedCid; cfg; now)
+
+-- | The ledger quote of the active config and feed, as a feed reader (the batcher).
+ledgerQuote : World -> Time -> Script (Either Rejection Quote)
+ledgerQuote w now = do
+  (_, cfg) <- oracleConfig w
+  (feedCid, _) <- currentFeed w
+  expectOk "probe quote" (probeQuote w.batcher [] feedCid cfg now)
+
+-- | The print the feed currently points at.
+latestPrint : World -> Script TcpiLatest
+latestPrint w = do
+  (_, feed) <- currentFeed w
+  case feed.latest of
+    Some l -> pure l
+    None -> abort "the feed has no print"
+
+-- | T-ORA-07: a 3.68 print quotes pricePerHour 3.0912 (84%), price36 3.0912e24 (Solidity
+-- `price()`), and 1e18 hour atoms (one GPU-hour) are worth 3,091,200 loan atoms (3.0912
+-- USDC). The ledger quote (feed + round fetched, ledger-time freshness) is the same value.
+t_ora_07_adapterPriceScaling : Script ()
+t_ora_07_adapterPriceScaling = script do
+  w <- setupLabs ""
+  (_, cfg) <- oracleConfig w
+  (_, feed) <- currentFeed w
+  now <- getTime
+  assertEqual "haircut" 8400 cfg.haircutBps
+  q <- expectQuote "pure quote" (quotePure cfg feed.keyset feed.latest now)
+  assertEqual "answer" 3.68 q.answer
+  assertEqual "pricePerHour = 3.68 x 84%" 3.0912 q.pricePerHour
+  assertEqual "price36 (Solidity price())" 3091200000000000000000000.0 q.price36
+  assertEqual "1e18 hour atoms -> loan atoms" 3091200.0 (collateralValueAtoms q 1000000000000000000.0)
+  assertEqual "half an hour floors exactly" 1545600.0 (collateralValueAtoms q 500000000000000000.0)
+  q2 <- expectQuote "ledger quote" =<< ledgerQuote w now
+  assertEqual "ledger quote == pure quote (the day-1 print is not an emergency)" q q2
+
+-- | T-ORA-08: fail closed after two days. Age exactly 172,800 s quotes; 172,801 s is
+-- labs/StalePrice (meta age=172801), both on an explicit `now` and on LEDGER time; and a
+-- caller who passes an old `now` while the ledger has moved on is still refused
+-- (meta clock=ledger), because `fetchQuote` also checks `isLedgerTimeLE (asOf + 2 d)`.
+-- (The borrow half of the spec row needs the pool; see the module header.)
+t_ora_08_adapterFailsClosedWhenStale : Script ()
+t_ora_08_adapterFailsClosedWhenStale = script do
+  w <- setupLabs ""
+  (_, cfg) <- oracleConfig w
+  (_, feed) <- currentFeed w
+  l <- latestPrint w
+  let t0 = l.asOf
+  assertEqual "maxStaleness (s)" 172800 (maxStalenessSeconds cfg)
+  -- pure, explicit `now`
+  _ <- expectQuote "pure, age 172,800 s" (quotePure cfg feed.keyset feed.latest (plusSeconds t0 172800))
+  rej <- expectRejection "StalePrice" (quotePure cfg feed.keyset feed.latest (plusSeconds t0 172801))
+  assertRejectionMeta rej [("age", "172801"), ("maxStaleness", "172800")]
+  -- on the ledger: same boundary
+  setTime (plusSeconds t0 172800)
+  _ <- expectQuote "ledger, age 172,800 s" =<< ledgerQuote w (plusSeconds t0 172800)
+  setTime (plusSeconds t0 172801)
+  rej2 <- expectRejection "StalePrice" =<< ledgerQuote w (plusSeconds t0 172801)
+  assertRejectionMeta rej2 [("age", "172801")]
+  -- a fresh-looking `now` does not help once LEDGER time is past asOf + 2 days
+  rej3 <- expectRejection "StalePrice" =<< ledgerQuote w t0
+  assertRejectionMeta rej3 [("clock", "ledger")]
+
+-- | T-ORA-12: the federation rotates its keys. A 2-of-3 `SetOracleConfig` vote pins the new
+-- keyset hash; the feed is still signed by the OLD keyset, so every quote now fails
+-- closed with labs/KeysetMismatch until a feed under the new keyset is configured.
+t_ora_12_keysetRotationFailsClosed : Script ()
+t_ora_12_keysetRotationFailsClosed = script do
+  w <- setupLabs ""
+  (cfgCid, cfg) <- oracleConfig w
+  (_, feed) <- currentFeed w
+  now <- getTime
+  -- demo only: the hash of a keyset the harness does not hold
+  let rotated = sha256Text "demo only: rotated TCPI federation keyset"
+  res <- opsVote w SetOracleConfig with cfgCid; expectedKeysetHash = rotated
+  newCfgCid <- case res of
+    OracleConfigUpdated{..} -> pure oracleCfgCid
+    _ -> abort "expected OracleConfigUpdated"
+  (cfgCid2, cfg2) <- oracleConfig w
+  assertEqual "the vote replaced the config" newCfgCid cfgCid2
+  assertEqual "only the keyset hash changed" (cfg with expectedKeysetHash = rotated) cfg2
+  old <- queryContractId w.ops cfgCid
+  assertEqual "old config archived" None old
+  rej <- expectRejection "KeysetMismatch" (quotePure cfg2 feed.keyset feed.latest now)
+  assertRejectionMeta rej [("expected", rotated), ("got", keysetHash w.keyset)]
+  rej2 <- expectRejection "KeysetMismatch" =<< ledgerQuote w now
+  assertRejectionMeta rej2 [("expected", rotated)]
+
+-- | Extra: a user who is NOT one of the feed's readers quotes through explicit disclosure
+-- (b.7 "read via explicit disclosure"). Canton concept: a disclosed contract is a signed
+-- copy of an active contract that a stakeholder hands to the submitter out of band; the
+-- submission attaches it and the ledger validates it as if the submitter could see it.
+-- Steps (borrower1 is not a feed reader):
+--   1. own probe, nothing disclosed           -> fails: the feed is unknown to borrower1;
+--   2. own probe, feed + round disclosed      -> AUTHORIZATION failure: a fetch needs one
+--      of the feed's stakeholders among the authorizers, and borrower1 is not one;
+--   3. ops-signed probe, only the feed disclosed -> fails: the round is unknown;
+--   4. ops-signed probe, feed + round disclosed  -> the quote.
+-- So in the lending stage the pool (signed by ops) runs the quote and the user's
+-- submission discloses the feed and the round.
+t_ora_x2_userQuotesByExplicitDisclosure : Script ()
+t_ora_x2_userQuotesByExplicitDisclosure = script do
+  w <- setupLabs ""
+  (_, cfg) <- oracleConfig w
+  (feedCid, _) <- currentFeed w
+  l <- latestPrint w
+  now <- getTime
+  Some feedD <- queryDisclosure w.petahourOracle feedCid
+  Some roundD <- queryDisclosure w.petahourOracle l.roundCid
+  -- 1.
+  r1 <- probeQuote w.borrower1 [] feedCid cfg now
+  case r1 of
+    Left _ -> pure ()
+    Right _ -> abort "a non-reader should not see the feed without disclosure"
+  -- 2.
+  expectAuthorizationFailure "disclosure is visibility, not authority"
+    (probeQuote w.borrower1 [feedD, roundD] feedCid cfg now)
+  -- 3. and 4.: the pool-shaped probe (test fixture created by ops, like `setupLabs` L1)
+  probe <- submit w.ops do createCmd OpsQuoteProbe with ops = w.ops; user = w.borrower1
+  let quoteCmd = exerciseCmd probe OpsQuoteProbe_Quote with feedCid; cfg; now
+  r3 <- trySubmit (actAs w.borrower1 <> disclose feedD) quoteCmd
+  case r3 of
+    Left _ -> pure ()
+    Right _ -> abort "the round was not disclosed; the adapter's fetch should fail"
+  q <- expectQuote "disclosed quote" =<< submit (actAs w.borrower1 <> discloseMany [feedD, roundD]) quoteCmd
+  assertEqual "pricePerHour" 3.0912 q.pricePerHour
+  assertEqual "roundId" l.roundId q.roundId
+
+-- | Extra: the signed `emergency` flag lives on the round contract, not on the feed's
+-- `latest` pointer. The ledger quote reads it from the round (Hardened mode H2 uses it);
+-- the pure quote cannot see it and reports False.
+t_ora_x3_emergencyFlagComesFromRound : Script ()
+t_ora_x3_emergencyFlagComesFromRound = script do
+  w <- setupLabs ""
+  advance 86400
+  _ <- publish w 3.70 True
+  now <- getTime
+  (_, cfg) <- oracleConfig w
+  (_, feed) <- currentFeed w
+  qp <- expectQuote "pure" (quotePure cfg feed.keyset feed.latest now)
+  assertEqual "pure quote: no emergency information" False qp.emergency
+  q <- expectQuote "ledger" =<< ledgerQuote w now
+  assertTrue "ledger quote carries the signed emergency flag" q.emergency
+  assertEqual "roundId" 2 q.roundId
+  assertEqual "3.70 x 84%" 3.108 q.pricePerHour
+  assertEqual "price36" 3108000000000000000000000.0 q.price36
+
+-- | Extra: bad inputs fail closed. No print or a non-positive answer -> labs/BadPrice; a
+-- config pinned to another publisher refuses the harness feed (labs/KeysetMismatch,
+-- reason feedNotConfigured); the config's `ensure` rejects a 0 % or > 100 % haircut and a
+-- zero staleness window.
+t_ora_x4_badInputsFailClosed : Script ()
+t_ora_x4_badInputsFailClosed = script do
+  w <- setupLabs ""
+  (_, cfg) <- oracleConfig w
+  (feedCid, feed) <- currentFeed w
+  now <- getTime
+  rej <- expectRejection "BadPrice" (quotePure cfg feed.keyset None now)
+  assertRejectionMeta rej [("reason", "noPrint")]
+  _ <- expectRejection "BadPrice" (quotePure cfg feed.keyset (fmap (\x -> x with answer = 0.0) feed.latest) now)
+  rej2 <- expectRejection "KeysetMismatch" =<< expectOk "probe"
+            (probeQuote w.batcher [] feedCid (cfg with feedPublisher = w.anyone) now)
+  assertRejectionMeta rej2 [("reason", "feedNotConfigured")]
+  -- `ensure` bounds (bootstrap-style creates by ops, as in `setupLabs` L1)
+  expectPreconditionFailure "haircut 0" (trySubmit w.ops (createCmd cfg with haircutBps = 0))
+  expectPreconditionFailure "haircut above 100%" (trySubmit w.ops (createCmd cfg with haircutBps = 10001))
+  expectPreconditionFailure "zero staleness" (trySubmit w.ops (createCmd cfg with maxStaleness = secondsRel 0))

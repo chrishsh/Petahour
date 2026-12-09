@@ -1,0 +1,29 @@
+-- | The CIP-56 `Holding` interface (BUILD_SPEC b.1).
+--
+-- Canton concept: a *holding* is one contract that represents an amount of one
+-- instrument owned by one party (like a UTXO). The interface carries no choices: it is a
+-- read-only view (`HoldingView`) that wallets and apps use to list balances of any
+-- registry. Moving funds goes through registry-specific or allocation choices.
+--
+-- Labs implements `Holding` for its own instruments too (warehouse receipts, tranche
+-- shares), so all balances can be displayed uniformly.
+module Labs.Iface.Holding
+  ( HoldingView(..)
+  , Holding
+  ) where
+
+import Labs.Iface.Types
+
+-- | What every holding exposes. `amount` is display-grade Decimal (CIP-56 uses Decimal);
+-- Labs never computes with it (BUILD_SPEC c.1 point 3).
+data HoldingView = HoldingView with
+    owner : Party
+    instrumentId : InstrumentId
+    amount : Decimal
+    lock : Optional Lock
+    meta : Metadata
+  deriving (Eq, Show)
+
+-- | Marker interface for holdings; only the view is standardised.
+interface Holding where
+  viewtype HoldingView

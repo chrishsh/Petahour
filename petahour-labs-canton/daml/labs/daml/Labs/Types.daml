@@ -1,0 +1,66 @@
+-- | Small shared types of Petahour Labs (BUILD_SPEC b.4).
+--
+-- Daml note: these are plain data types (no templates), so they live in the Labs package
+-- and are serialised into contract arguments. Ledger API clients see enum constructors as
+-- JSON strings ("Parity", "Senior", ...) and records as JSON objects with these field names.
+module Labs.Types
+  ( Mode(..)
+  , PoolId(..)
+  , Tranche(..)
+  , MemberTier(..)
+  , ScreeningDecision(..)
+  , BatchMode(..)
+  , OpClass(..)
+  , opClassRank
+  , poolIdText
+  ) where
+
+-- | Behaviour switch per pool. `Parity` reproduces the Solidity PoC exactly; `Hardened`
+-- applies the documented fixes H1..H5 (BUILD_SPEC b.9.12).
+data Mode = Parity | Hardened
+  deriving (Eq, Show)
+
+-- | A pool is one GPU SKU and one maturity bucket, for example `PoolId "B200" "2027Q1"`.
+data PoolId = PoolId with
+    sku : Text
+    bucket : Text
+  deriving (Eq, Ord, Show)
+
+-- | The two tranches of a pool's capital stack.
+data Tranche = Senior | FirstLoss
+  deriving (Eq, Show)
+
+-- | Membership tier of a KYC'd Labs member. `Protocol` is used for Labs' own accounts
+-- (labs-treasury, labs-desk).
+data MemberTier = Participant | Protocol | MarketMaker
+  deriving (Eq, Show)
+
+-- | Outcome of a sanctions / KYC screening by the screening provider.
+data ScreeningDecision = Clear | Review | Deny
+  deriving (Eq, Show)
+
+-- | `Strict`: one failing item aborts the whole batch transaction.
+-- `Lenient`: a failing item is rejected softly (its intent is refunded) and the others fill.
+data BatchMode = Strict | Lenient
+  deriving (Eq, Show)
+
+-- | Operation classes in the ledger-enforced batch order: cures first, then liquidations,
+-- deposits, releases, borrows, redeems and finally housekeeping (FIFO inside a class).
+-- The derived `Ord` follows the constructor order, which IS the batch order.
+data OpClass
+  = ClsCure
+  | ClsLiquidation
+  | ClsDeposit
+  | ClsRelease
+  | ClsBorrow
+  | ClsRedeem
+  | ClsHousekeeping
+  deriving (Eq, Ord, Show, Enum)
+
+-- | 1-based rank of a class in the batch order (ClsCure = 1 ... ClsHousekeeping = 7).
+opClassRank : OpClass -> Int
+opClassRank c = fromEnum c + 1
+
+-- | Stable text form of a pool id, for references and metadata: "B200/2027Q1".
+poolIdText : PoolId -> Text
+poolIdText p = p.sku <> "/" <> p.bucket

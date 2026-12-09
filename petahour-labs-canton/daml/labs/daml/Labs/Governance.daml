@@ -1,0 +1,413 @@
+-- | Labs governance: the DSO pattern (BUILD_SPEC b.5, security controls SC-01, SC-02,
+-- SC-17). `labs-ops` NEVER submits a command.
+--
+-- How a party that cannot submit still acts:
+--   * In production `labs-ops` is a decentralized party: its namespace is owned 2-of-3 by
+--     Labs, the trustee and the administrator, and it is hosted on three participants with
+--     confirmation threshold 2. No single node can submit as labs-ops; every transaction
+--     that labs-ops signs must be confirmed by two of the three participants, and each of
+--     them re-executes the Daml code to check it.
+--   * labs-ops therefore acts only through contracts it signed earlier, whose choices are
+--     controlled by OTHER parties. When such a choice is exercised, its body runs with
+--     labs-ops's authority too (Daml delegation). The power of labs-ops is exactly the
+--     union of the choice bodies below and of the pool / issuer / compliance delegations.
+--   * `OpsRules` is the governance entry point: a member proposes an `OpsAction`, another
+--     member approves, and once `threshold` (2) distinct members approved before
+--     `expiresAt`, any member executes it. The set of actions is CLOSED (a data type), so a
+--     vote can only do what the code allows; economic pool parameters are not in it.
+--   * Narrow delegations: the batcher gets one choice (`Batch_Apply`), the issuer one
+--     (`Issuer_ApproveMint`), the monitor one (`Monitor_Flag`). Each can be switched off or
+--     rotated by a vote (SetBatcherActive, RotateBatcher).
+--
+-- PoC bootstrap (ADR 7.3): labs-ops starts single-hosted at threshold 1 and creates
+-- `OpsRules`, `PassportIndex` and `OracleConfig` directly; everything after that goes
+-- through votes, exactly as in production.
+--
+-- Members' visibility: an `OpsAction` refers to ops-signed contracts that the members do
+-- not observe (oracle config, passport index, delegations). Members are hosted on the same
+-- participants as labs-ops, so their ledger API users carry `readAs labs-ops` rights; the
+-- executor submits with `actAs member, readAs labs-ops`.
+--
+-- Pool governance (added with the pool ledger, E1.4a): `CreatePool` creates a pool's
+-- contracts (config, ledger, treasury book, intent factory, batcher delegation),
+-- `SetIntentsPaused` pauses a pool's front door, `UpdatePoolOps` changes the NON-economic
+-- batch limits, and `BatcherDelegation.Batch_Apply` is the batcher's only power. The
+-- import graph is Governance -> Pool -> Membership/Receipts/Oracle.
+-- Liquidations and satellites (E1.4b): `CreatePool` also creates the pool's read-only
+-- satellites (Labs.Pool.Snapshot, b.9.11), and `MonitorDelegation.Monitor_Flag` turns an
+-- unhealthy position into a `LiquidationOpportunity` (Labs.Liquidation, b.12) after
+-- re-checking its health on the ledger.
+module Labs.Governance
+  ( OpsRules(..)
+  , OpsRules_Propose(..)
+  , OpsRules_Execute(..)
+  , OpsVote(..)
+  , OpsVote_Approve(..)
+  , OpsAction(..)
+  , OpsResult(..)
+  , BatcherDelegation(..)
+  , Batch_Apply(..)
+  , MonitorDelegation(..)
+  , Monitor_Flag(..)
+  , performAction
+  ) where
+
+import DA.Action (when)
+import DA.List (unique)
+import qualified DA.Set as Set
+import DA.Time (RelTime, isLedgerTimeLT)
+
+import Labs.Errors
+import Labs.Liquidation (LiquidationOpportunity(..))
+import Labs.Oracle
+import Petahour.Oracle (TcpiFeed)
+import Labs.Pool.Batch
+import Labs.Pool.Config (PoolConfig(..), PoolConfigData(..), poolParamsOf, validatePoolParams)
+import Labs.Pool.Intent (IntentFactory(..), defaultMaxTtl)
+import Labs.Pool.Ledger (PoolLedger(..), PoolLedger_ApplyBatch(..), TreasuryLedger(..))
+import qualified Labs.Pool.Logic as L
+import Labs.Pool.Position (LoanPosition(..), positionStateOf)
+import Labs.Pool.Snapshot (SatelliteCids, SatelliteParties(..), createSatellites)
+import Labs.Pool.State (PoolState(..), emptyTreasury, newMarket, newVault)
+import Labs.Receipts
+import Labs.Time (assertWholeSeconds, microsOf, requireLedgerTimeNear)
+import Labs.Types
+
+-- ---------------------------------------------------------------------------------------
+-- Actions
+-- ---------------------------------------------------------------------------------------
+
+-- | What a successful vote can do. Closed set: nothing outside this list can be done with
+-- labs-ops's authority through governance.
+data OpsAction
+  = SetBatcherActive with
+      delegationCid : ContractId BatcherDelegation
+      active : Bool
+  | RotateBatcher with
+      delegationCid : ContractId BatcherDelegation
+      newBatcher : Party
+  | SetOracleConfig with                        -- ^ key rotation of the federation (T-ORA-12)
+      cfgCid : ContractId OracleConfig
+      expectedKeysetHash : Text
+  | RegisterPassport with
+      indexCid : ContractId PassportIndex
+      passportId : Text
+  | CreateIssuerDelegation with
+      issuer : Party
+      mode : Mode
+      universeId : Text
+      compliance : Party                        -- ^ deviation D-2 (trust anchors)
+      passportRegistry : Party
+  | CreateMonitorDelegation with
+      monitor : Party
+      poolId : PoolId
+      liquidators : [Party]                     -- ^ observers of the opportunities (E1.4b)
+  | CreatePool with                             -- ^ b.5; validates the economic parameters
+      config : PoolConfigData
+      batcher : Party
+      issuer : Party                            -- ^ spec field; reserved (receipt issuer of the bucket)
+      snapshotReaders : [Party]                 -- ^ PoolSnapshot readers (with config.snapshotReaders)
+      compliance : Party                        -- ^ deviation D-2 (trust anchor of the pool)
+      launchTime : Time                         -- ^ deviation: the spec's "now arg" (whole seconds)
+  | SetIntentsPaused with
+      factoryCid : ContractId IntentFactory
+      paused : Bool
+  | UpdatePoolOps with                          -- ^ non-economic limits only
+      configCid : ContractId PoolConfig
+      maxItems : Int
+      maxPerRequester : Int
+      escapeGrace : RelTime
+      ledgerCid : ContractId PoolLedger         -- ^ deviation: re-pointed to the new config
+      factoryCid : ContractId IntentFactory     -- ^ deviation: re-pointed to the new config
+  deriving (Eq, Show)
+
+-- | What an executed action produced.
+data OpsResult
+  = BatcherDelegationUpdated with batcherDelegationCid : ContractId BatcherDelegation
+  | OracleConfigUpdated with oracleCfgCid : ContractId OracleConfig
+  | PassportRegistered with newIndexCid : ContractId PassportIndex; capacityCid : ContractId CapacityRegistry
+  | IssuerDelegationCreated with issuerDelegationCid : ContractId IssuerDelegation
+  | MonitorDelegationCreated with monitorDelegationCid : ContractId MonitorDelegation
+  | PoolCreated with
+      configCid : ContractId PoolConfig
+      ledgerCid : ContractId PoolLedger
+      treasuryCid : ContractId TreasuryLedger
+      factoryCid : ContractId IntentFactory
+      batcherDelegationCid : ContractId BatcherDelegation
+      satellites : SatelliteCids                -- ^ deviation (additive): the b.9.11 satellites
+  | IntentsPausedSet with factoryCid : ContractId IntentFactory
+  | PoolOpsUpdated with
+      configCid : ContractId PoolConfig
+      ledgerCid : ContractId PoolLedger
+      factoryCid : ContractId IntentFactory
+  deriving (Eq, Show)
+
+-- ---------------------------------------------------------------------------------------
+-- Rules and votes
+-- ---------------------------------------------------------------------------------------
+
+-- | The governance rules: `members` = [labs-m-labs, labs-m-trustee, labs-m-admin],
+-- `threshold` = 2. Members observe it so they can propose and execute.
+template OpsRules
+  with
+    ops : Party
+    members : [Party]
+    threshold : Int
+  where
+    signatory ops
+    observer members
+    ensure threshold >= 2 && threshold <= length members && unique members
+
+    -- | A member opens a vote; the proposer's approval is counted.
+    -- Non-member -> labs/NotMember; expiresAt not in the future -> labs/VoteExpired.
+    nonconsuming choice OpsRules_Propose : ContractId OpsVote
+      with
+        proposer : Party
+        action : OpsAction
+        expiresAt : Time
+      controller proposer
+      do
+        requireMember members proposer
+        open <- isLedgerTimeLT expiresAt
+        labsRequire open "VoteExpired" failedPrecondition [("expiresAt", show (microsOf expiresAt))]
+        create OpsVote with ops; members; action; proposer; approvals = [proposer]; expiresAt
+
+    -- | A member executes a vote that reached the threshold before it expired. The vote is
+    -- archived (no replay) and the action runs with labs-ops's authority.
+    --   executor not a member                 -> labs/NotMember
+    --   vote of other rules                   -> labs/NotMember (reason foreignVote)
+    --   distinct member approvals < threshold -> labs/VoteThreshold
+    --   ledger time >= expiresAt              -> labs/VoteExpired
+    nonconsuming choice OpsRules_Execute : OpsResult
+      with
+        executor : Party
+        voteCid : ContractId OpsVote
+      controller executor
+      do
+        requireMember members executor
+        vote <- fetch voteCid
+        labsRequire (vote.ops == ops && vote.members == members) "NotMember" failedPrecondition
+          [("reason", "foreignVote")]
+        let n = countApprovals members vote.approvals
+        labsRequire (n >= threshold) "VoteThreshold" failedPrecondition
+          [("approvals", show n), ("threshold", show threshold)]
+        open <- isLedgerTimeLT vote.expiresAt
+        labsRequire open "VoteExpired" failedPrecondition [("expiresAt", show (microsOf vote.expiresAt))]
+        archive voteCid
+        performAction ops vote.action
+
+-- | An open vote. Signed by ops (created only by `OpsRules_Propose`), so approvals cannot
+-- be forged: a contract with ops as signatory can only come from an ops-signed choice.
+template OpsVote
+  with
+    ops : Party
+    members : [Party]
+    action : OpsAction
+    proposer : Party
+    approvals : [Party]
+    expiresAt : Time
+  where
+    signatory ops
+    observer members
+    ensure unique approvals
+
+    -- | Add the approver. Non-member -> labs/NotMember; already approved ->
+    -- labs/AlreadyRegistered; expired -> labs/VoteExpired.
+    choice OpsVote_Approve : ContractId OpsVote
+      with
+        approver : Party
+      controller approver
+      do
+        requireMember members approver
+        when (approver `elem` approvals) $
+          labsFailM "AlreadyRegistered" failedPrecondition [("reason", "alreadyApproved"), ("who", partyToText approver)]
+        open <- isLedgerTimeLT expiresAt
+        labsRequire open "VoteExpired" failedPrecondition [("expiresAt", show (microsOf expiresAt))]
+        create this with approvals = approvals <> [approver]
+
+-- | labs/NotMember unless `p` is one of `members`.
+requireMember : [Party] -> Party -> Update ()
+requireMember members p =
+  labsRequire (p `elem` members) "NotMember" failedPrecondition [("who", partyToText p)]
+
+-- | Number of DISTINCT approvals that come from members.
+countApprovals : [Party] -> [Party] -> Int
+countApprovals members approvals = Set.size (Set.fromList (filter (`elem` members) approvals))
+
+-- | Run one action with ops's authority (only callable from a body that has it).
+performAction : Party -> OpsAction -> Update OpsResult
+performAction ops action = case action of
+  SetBatcherActive{..} -> do
+    d <- fetchOwn ops delegationCid (\x -> x.ops)
+    archive delegationCid
+    BatcherDelegationUpdated <$> create d with active
+  RotateBatcher{..} -> do
+    d <- fetchOwn ops delegationCid (\x -> x.ops)
+    archive delegationCid
+    BatcherDelegationUpdated <$> create d with batcher = newBatcher
+  SetOracleConfig{..} -> do
+    c <- fetchOwn ops cfgCid (\x -> x.ops)
+    archive cfgCid
+    OracleConfigUpdated <$> create c with expectedKeysetHash
+  RegisterPassport{..} -> do
+    _ <- fetchOwn ops indexCid (\x -> x.ops)
+    (idx, cap) <- exercise indexCid PassportIndex_Register with passportId
+    pure (PassportRegistered with newIndexCid = idx; capacityCid = cap)
+  CreateIssuerDelegation{..} ->
+    IssuerDelegationCreated <$> create IssuerDelegation with
+      ops; issuer; active = True; mode; universeId; compliance; passportRegistry
+  CreateMonitorDelegation{..} ->
+    MonitorDelegationCreated <$> create MonitorDelegation with
+      ops; monitor; poolId; liquidators
+  CreatePool{..} -> do
+    -- InvalidFee / InvalidYield / InvalidLicence, in the Solidity constructor order
+    case validatePoolParams (poolParamsOf config) of
+      Left r -> labsFailM r.errorId (categoryOf r.errorId) r.meta
+      Right () -> pure ()
+    labsRequireC (config.maxItems > 0 && config.maxPerRequester > 0) "BatchTooLarge"
+      [("maxItems", show config.maxItems), ("maxPerRequester", show config.maxPerRequester)]
+    assertWholeSeconds launchTime
+    requireLedgerTimeNear launchTime
+    let poolId = config.poolId
+    configCid <- create PoolConfig with ops; config
+    ledgerCid <- create PoolLedger with
+      ops; poolId; configCid; compliance
+      market = newMarket launchTime
+      vault = newVault launchTime
+      poolCashCids = []
+      batchSeq = 0
+      lastBatchAt = launchTime
+    treasuryCid <- create TreasuryLedger with
+      ops; poolId; treasury = config.treasury; petahour = config.petahour
+      state = emptyTreasury; cashCids = []
+    factoryCid <- create IntentFactory with
+      ops; poolId; configCid; paused = False; maxTtl = defaultMaxTtl; compliance
+    batcherDelegationCid <- create BatcherDelegation with ops; batcher; poolId; active = True
+    -- the read-only satellites (b.9.11); `issuer` is carried for the bucket's receipt issuer
+    let sp = SatelliteParties with
+          ops; poolId; petahour = config.petahour; curator = config.curator; treasury = config.treasury
+          readers = dedupParties (config.snapshotReaders ++ snapshotReaders)
+        s0 = PoolState with market = newMarket launchTime; vault = newVault launchTime; treasury = emptyTreasury
+    satellites <- createSatellites (poolParamsOf config) sp s0 launchTime 0
+    pure PoolCreated with configCid; ledgerCid; treasuryCid; factoryCid; batcherDelegationCid; satellites
+  SetIntentsPaused{..} -> do
+    f <- fetchOwn ops factoryCid (\x -> x.ops)
+    archive factoryCid
+    IntentsPausedSet <$> create f with paused
+  UpdatePoolOps{..} -> do
+    c <- fetchOwn ops configCid (\x -> x.ops)
+    l <- fetchOwn ops ledgerCid (\x -> x.ops)
+    f <- fetchOwn ops factoryCid (\x -> x.ops)
+    labsRequireC (l.configCid == configCid && f.configCid == configCid && l.poolId == c.config.poolId && f.poolId == c.config.poolId)
+      "PoolMismatch" [("reason", "configNotInUse")]
+    labsRequireC (maxItems > 0 && maxPerRequester > 0) "BatchTooLarge"
+      [("maxItems", show maxItems), ("maxPerRequester", show maxPerRequester)]
+    archive configCid
+    let updated = c.config with maxItems; maxPerRequester; escapeGrace
+    newConfig <- create c with config = updated
+    archive ledgerCid
+    newLedger <- create l with configCid = newConfig
+    archive factoryCid
+    newFactory <- create f with configCid = newConfig
+    pure PoolOpsUpdated with configCid = newConfig; ledgerCid = newLedger; factoryCid = newFactory
+
+-- | Parties without duplicates, in first-seen order.
+dedupParties : [Party] -> [Party]
+dedupParties = foldl (\acc p -> if p `elem` acc then acc else acc ++ [p]) []
+
+-- | Fetch an ops-signed contract and check it belongs to THIS ops.
+fetchOwn : (HasFetch t) => Party -> ContractId t -> (t -> Party) -> Update t
+fetchOwn ops cid opsOf = do
+  x <- fetch cid
+  labsRequire (opsOf x == ops) "NotMember" failedPrecondition [("reason", "foreignContract")]
+  pure x
+
+-- ---------------------------------------------------------------------------------------
+-- Narrow delegations
+-- ---------------------------------------------------------------------------------------
+
+-- | The batcher's only power over a pool (SC-02). `Batch_Apply` checks `active`
+-- (labs/DelegationInactive) and the pool id (labs/PoolMismatch), then applies the batch;
+-- every outcome is computed by Daml code, not by the batcher.
+template BatcherDelegation
+  with
+    ops : Party
+    batcher : Party
+    poolId : PoolId
+    active : Bool
+  where
+    signatory ops
+    observer batcher
+
+    -- | Apply a batch. The body runs with labs-ops's authority (signatory) plus the
+    -- batcher's (controller), which is exactly what `PoolLedger_ApplyBatch` needs. The
+    -- batcher submits with `readAs labs-ops` to see the pool's contracts.
+    nonconsuming choice Batch_Apply : BatchResult
+      with
+        ledgerCid : ContractId PoolLedger
+        args : BatchArgs
+      controller batcher
+      do
+        labsRequireC active "DelegationInactive" [("batcher", partyToText batcher)]
+        l <- fetch ledgerCid
+        labsRequireC (l.poolId == poolId && l.ops == ops) "PoolMismatch" [("reason", "foreignLedger")]
+        exercise ledgerCid PoolLedger_ApplyBatch with args
+
+-- | A liquidation monitor's delegation (b.12): its only power is `Monitor_Flag`.
+template MonitorDelegation
+  with
+    ops : Party
+    monitor : Party
+    poolId : PoolId
+    liquidators : [Party]
+  where
+    signatory ops
+    observer monitor
+
+    -- | Flag an unhealthy position. The monitor computed health off-ledger (from what
+    -- its `readAs labs-ops` right shows it); the LEDGER re-checks it here at `flagTime`,
+    -- so a flag cannot be invented:
+    --   flagTime not whole seconds / not near ledger time -> LedgerTimeSkew
+    --   ledger or position of another pool / ops          -> PoolMismatch
+    --   oracle refusal (stale price, keyset)              -> StalePrice, KeysetMismatch, ...
+    --   the position is healthy (or has no debt)          -> PositionHealthy
+    -- Nonconsuming: two independent monitors may flag the same position; a duplicate
+    -- opportunity is harmless (a fill makes the other one moot; the monitor expires it).
+    nonconsuming choice Monitor_Flag : ContractId LiquidationOpportunity
+      with
+        ledgerCid : ContractId PoolLedger
+        positionCid : ContractId LoanPosition
+        feedCid : ContractId TcpiFeed
+        flagTime : Time
+      controller monitor
+      do
+        assertWholeSeconds flagTime
+        requireLedgerTimeNear flagTime
+        l <- fetch ledgerCid
+        labsRequireC (l.ops == ops && l.poolId == poolId) "PoolMismatch" [("reason", "foreignLedger")]
+        cfgC <- fetch l.configCid
+        let params = poolParamsOf cfgC.config
+        oracleCfg <- fetch cfgC.config.oracleCfgCid
+        quote <- fetchQuote feedCid oracleCfg flagTime
+        p <- fetch positionCid
+        labsRequireC (p.ops == ops && p.poolId == poolId) "PoolMismatch"
+          [("reason", "foreignPosition"), ("positionId", p.positionId)]
+        pos <- positionStateOf p
+        let m = L.accrue params flagTime l.market
+        ok <- case L.healthy params m pos quote flagTime of
+          Left r -> labsFailM r.errorId (categoryOf r.errorId) r.meta
+          Right h -> pure h
+        labsRequireC (not ok) "PositionHealthy" [("positionId", p.positionId)]
+        q <- case quote of
+          Left r -> labsFailM r.errorId (categoryOf r.errorId) r.meta
+          Right q -> pure q
+        create LiquidationOpportunity with
+          ops; monitor; liquidators; poolId
+          borrower = p.borrower
+          positionId = p.positionId
+          positionCid
+          debt = L.debtOf params m pos flagTime
+          collateralHours = p.collateralHours
+          maxBorrow = L.maxBorrow params pos q flagTime
+          flaggedAt = flagTime
+          quoteRoundId = q.roundId

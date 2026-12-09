@@ -1,0 +1,364 @@
+-- | User intents (BUILD_SPEC b.9.9): how a user asks the pool to do something.
+--
+-- On Ethereum a user calls `vault.deposit(...)` and the call executes immediately. On
+-- Canton the pool is ONE single-writer contract (`PoolLedger`) that only labs-ops can
+-- change, and labs-ops cannot submit (it is a 2-of-3 hosted party). So a user action is
+-- split in two:
+--
+--   1. The user submits a `PoolIntent` through the pool's `IntentFactory`. The factory is
+--      an ops-signed contract the user reaches by EXPLICIT DISCLOSURE; its nonconsuming
+--      choice `IntentFactory_Submit` (controller = the user) runs the static checks
+--      (pause, clock, deadline, amounts, credential, cash allocation, role) and creates
+--      the intent signed by BOTH the user and labs-ops. The intent is the user's standing
+--      authorisation for exactly this operation, until its deadline.
+--   2. The batcher includes the intent in a batch (`Batch_Apply` -> `PoolLedger_ApplyBatch`,
+--      Labs.Pool.Ledger). The pure kernel (Labs.Pool.Logic) decides; then
+--      `PoolIntent_Fill` performs the requester-side effects with the requester's
+--      authority, which the intent carries: execute the CIP-56 cash allocation, burn and
+--      mint tranche holdings, pledge or return warehouse receipts, open a position.
+--      A refused item is closed with `PoolIntent_Reject`, which cancels the allocation
+--      (the user's cash is unlocked).
+--
+-- Cash never moves on a promise: an inbound operation (deposit, repay, ...) carries a
+-- CIP-56 `Allocation` whose executor and receiver are labs-ops; the money is locked to the
+-- settlement until the batch executes it or the intent is rejected / cancelled.
+--
+-- Module layering (Daml modules cannot import each other in a cycle):
+--   Position, Holding  <-  IntentOp (operations, FillOutcome)
+--                      <-  Intent (this module: IntentFactory, PoolIntent)
+--                      <-  Ledger (PoolLedger, the batch algorithm)
+--                      <-  Batch (vocabulary re-exports)
+-- The batch must fill intents, so the ledger imports this module, and no choice here can
+-- mention `PoolLedger`. Deviation: the spec's `PoolIntent_Escape` (a choice on the intent
+-- that runs the ledger) therefore cannot exist on this template; the escape lane is
+-- `PoolLedger_Escape` itself, controlled by the intent's requester and running the same
+-- checks (Labs.Pool.Ledger). A Daml interface would also break the cycle, but this
+-- package must not define interfaces (Daml upgrade rule: interfaces live in their own
+-- package, here petahour-labs-iface).
+module Labs.Pool.Intent
+  ( -- * Operations (re-exported from Labs.Pool.IntentOp)
+    IntentOp(..)
+  , opClass
+  , opName
+  , opPositionRef
+  , opPositionId
+  , opHoldingCids
+  , opReceiptCids
+  , inboundAmount
+  , needsEligibility
+  , isCuratorOp
+  , isTreasuryOp
+  , isRiskReducing
+  , toPureOp
+  , FillOutcome(..)
+  , outcomeOfPlan
+    -- * Templates
+  , IntentFactory(..)
+  , IntentFactory_Submit(..)
+  , PoolIntent(..)
+  , PoolIntent_Fill(..)
+  , PoolIntent_Reject(..)
+  , PoolIntent_Cancel(..)
+  , defaultMaxTtl
+  , fillPoolIntent
+  ) where
+
+import DA.Action (unless, when)
+import DA.Foldable (forA_)
+import DA.Optional (isNone)
+import DA.Time (RelTime, addRelTime, days, isLedgerTimeGE, isLedgerTimeLE, isLedgerTimeLT, seconds)
+
+import Labs.Errors
+import Labs.Iface.Allocation
+import Labs.Iface.Types (metadataFromList)
+import Labs.Membership (LabsMember(..))
+import Labs.Pool.Config (PoolConfig(..))
+import Labs.Pool.Holding (TrancheHolding(..), TrancheHolding_Burn(..))
+import Labs.Pool.IntentOp
+import Labs.Pool.Logic (FillPlan(..))
+import Labs.Pool.Position (LoanPosition(..))
+import Labs.Pool.State (PositionState(..))
+import Labs.Receipts (pledgeReceipt, receiptFromLot)
+import Labs.Time (isWholeSeconds, microsOf)
+import Labs.Types
+import Labs.Units (atomsToHours, atomsToShares, onGrid6)
+
+-- =======================================================================================
+-- Factory
+-- =======================================================================================
+
+-- | How far ahead a deadline may be (the Python sim uses the same 1 day).
+defaultMaxTtl : RelTime
+defaultMaxTtl = days 1
+
+-- | The pool's front door. Signed by labs-ops; users reach it by explicit disclosure.
+-- Deviation (E1.2 D-2 pattern): `compliance` pins whose credentials count.
+template IntentFactory
+  with
+    ops : Party
+    poolId : PoolId
+    configCid : ContractId PoolConfig
+    paused : Bool
+    maxTtl : RelTime
+    compliance : Party
+  where
+    signatory ops
+
+    -- | Submit an intent. Checks, in order:
+    --   paused                                           -> IntentsPaused
+    --   requestedAt not whole seconds / not near ledger  -> RequestedAtSkew
+    --   deadline <= requestedAt or > requestedAt + ttl    -> BadDeadline
+    --     (ttl = maxTtl, plus flNoticeSeconds for a first-loss exit in Hardened mode:
+    --     the H2 notice period is served by the intent itself, which must stay alive
+    --     until the notice is over; E1.4b fix, otherwise a Hardened exit could never pass)
+    --   an amount <= 0                                   -> ZeroAmount
+    --   a USD amount off the 6-dp grid                   -> OffGrid
+    --   eligibility (credential of this requester, of the pinned compliance party, not
+    --   expired at ledger time) when the op needs it     -> NotEligible
+    --   inbound op without a matching allocation         -> AllocationMismatch
+    --   curator op by another party                      -> NotCurator
+    --   treasury op by another party                     -> NotTreasury
+    nonconsuming choice IntentFactory_Submit : ContractId PoolIntent
+      with
+        requester : Party
+        intentId : Text
+        op : IntentOp
+        allocationCid : Optional (ContractId Allocation)
+        credentialCid : Optional (ContractId LabsMember)
+        requestedAt : Time
+        deadline : Time
+      controller requester
+      do
+        labsRequire (not paused) "IntentsPaused" failedPrecondition [("poolId", poolIdText poolId)]
+        requireRequestedAtNear requestedAt
+        cfgC <- fetch configCid
+        let cfg = cfgC.config
+            ttl = if cfg.mode == Hardened && isFirstLossExit op
+                    then maxTtl + seconds cfg.flNoticeSeconds
+                    else maxTtl
+        labsRequire (deadline > requestedAt && deadline <= addRelTime requestedAt ttl) "BadDeadline" failedPrecondition
+          [("requestedAt", show (microsOf requestedAt)), ("deadline", show (microsOf deadline))]
+        staticOpCheck op
+        labsRequire (cfgC.ops == ops && cfg.poolId == poolId) "PoolMismatch" invalidArgument [("reason", "foreignConfig")]
+        -- eligibility: the credential must be this requester's, issued by the pinned
+        -- compliance party for this ops, and not expired at LEDGER time.
+        eligibleUntil <- case credentialCid of
+          None -> do
+            when (needsEligibility op) $
+              labsFailM "NotEligible" failedPrecondition [("who", partyToText requester), ("reason", "noCredential")]
+            pure None
+          Some cc -> do
+            cred <- fetch cc
+            labsRequire (cred.compliance == compliance && cred.ops == ops) "NotEligible" failedPrecondition
+              [("who", partyToText requester), ("reason", "untrustedCredential")]
+            labsRequire (cred.member == requester) "NotEligible" failedPrecondition
+              [("who", partyToText requester), ("reason", "credentialOfAnotherParty")]
+            notExpired <- isLedgerTimeLE cred.kycExpiry
+            labsRequire notExpired "NotEligible" failedPrecondition
+              [("who", partyToText requester), ("reason", "kycExpired")]
+            pure (Some cred.kycExpiry)
+        -- cash: an inbound op must lock exactly its amount for labs-ops until the deadline.
+        case inboundAmount op of
+          None ->
+            labsRequire (isNone allocationCid) "AllocationMismatch" failedPrecondition [("reason", "unexpectedAllocation")]
+          Some amount -> case allocationCid of
+            None -> labsFailM "AllocationMismatch" failedPrecondition [("reason", "missingAllocation")]
+            Some ac -> do
+              a <- fetch ac
+              let v = view a
+                  leg = v.allocation.transferLeg
+                  st = v.allocation.settlement
+                  bad reason = labsFailM "AllocationMismatch" failedPrecondition [("reason", reason)]
+              -- the allocation must be the cash registry's own: its admin signs it (an
+              -- interface view alone could be forged by any template implementing it)
+              unless (cfg.cashInstrument.admin `elem` signatory a) $ bad "notRegistryAllocation"
+              unless (st.executor == ops) $ bad "executor"
+              unless (leg.receiver == ops) $ bad "receiver"
+              unless (leg.sender == requester) $ bad "sender"
+              unless (leg.instrumentId == cfg.cashInstrument) $ bad "instrument"
+              unless (leg.amount == amount) $
+                labsFailM "AllocationMismatch" failedPrecondition
+                  [("reason", "amount"), ("allocated", show leg.amount), ("expected", show amount)]
+              unless (st.settleBefore >= deadline) $ bad "settleBefore"
+        when (isCuratorOp op) $
+          labsRequire (requester == cfg.curator) "NotCurator" failedPrecondition [("who", partyToText requester)]
+        when (isTreasuryOp op) $
+          labsRequire (requester == cfg.treasury) "NotTreasury" failedPrecondition [("who", partyToText requester)]
+        create PoolIntent with
+          ops; requester; poolId; intentId; op; allocationCid; eligibleUntil; requestedAt; deadline; compliance
+
+-- | First-loss exits (Hardened H2 notice applies to them).
+isFirstLossExit : IntentOp -> Bool
+isFirstLossExit op = case op of
+  OpFirstLossWithdraw {} -> True
+  OpFirstLossRedeem {} -> True
+  _ -> False
+
+-- | `requestedAt` must be whole seconds, not in the future of ledger time and less than
+-- 60 s behind it (the T-BATCH-05 window), else labs/RequestedAtSkew.
+requireRequestedAtNear : Time -> Update ()
+requireRequestedAtNear t = do
+  labsRequire (isWholeSeconds t) "RequestedAtSkew" failedPrecondition
+    [("requestedAt", show (microsOf t)), ("reason", "not whole seconds")]
+  notFuture <- isLedgerTimeGE t
+  recent <- isLedgerTimeLT (addRelTime t (seconds 60))
+  labsRequire (notFuture && recent) "RequestedAtSkew" failedPrecondition
+    [("requestedAt", show (microsOf t)), ("notFuture", show notFuture), ("recent", show recent)]
+
+-- | Amount checks that need no state: positive amounts (ZeroAmount), USD on the 6-dp
+-- grid (OffGrid), a non-empty receipt list for a posting.
+staticOpCheck : IntentOp -> Update ()
+staticOpCheck op = case op of
+  OpSeniorDeposit a -> usd a
+  OpSeniorWithdraw a _ -> usd a
+  OpSeniorRedeem sh _ -> positive (sh > 0.0)
+  OpFirstLossDeposit a -> usd a
+  OpFirstLossWithdraw a _ -> usd a
+  OpFirstLossRedeem sh _ -> positive (sh > 0.0)
+  OpPostCollateral _ rs ->
+    labsRequire (not (null rs)) "ZeroAmount" invalidArgument [("op", opName op)]
+  OpWithdrawCollateral _ h -> positive (h > 0.0)
+  OpBorrow _ a mf -> do
+    usd a
+    labsRequire (mf >= 0.0) "ZeroAmount" invalidArgument [("op", opName op), ("maxFee", show mf)]
+    labsRequire (onGrid6 mf) "OffGrid" invalidArgument [("maxFee", show mf)]
+  OpRepay _ a -> usd a
+  OpLiquidate _ _ seize mr -> do
+    positive (seize > 0.0)
+    usd mr
+  OpCuratorAllocate a -> usd a
+  OpCuratorDeallocate a -> usd a
+  OpCollectCuratorFees sh -> positive (sh > 0.0)
+  OpPayLicence -> pure ()
+  OpSettle -> pure ()
+  OpClearWorthless -> pure ()
+  OpTreasuryCoInvest a -> usd a
+  OpTreasuryFund a -> usd a
+  OpTreasuryWithdraw a -> usd a
+  OpTreasuryRedeemFirstLoss sh _ -> positive (sh > 0.0)
+  OpDonate a -> usd a
+  where
+    positive ok = labsRequire ok "ZeroAmount" invalidArgument [("op", opName op)]
+    usd a = do
+      positive (a > 0.0)
+      labsRequire (onGrid6 a) "OffGrid" invalidArgument [("op", opName op), ("amount", show a)]
+
+-- =======================================================================================
+-- The intent
+-- =======================================================================================
+
+-- | One user request, signed by the requester and labs-ops. `eligibleUntil` is the KYC
+-- expiry of the credential checked at submit (None when the op needs no credential).
+template PoolIntent
+  with
+    ops : Party
+    requester : Party
+    poolId : PoolId
+    intentId : Text
+    op : IntentOp
+    allocationCid : Optional (ContractId Allocation)
+    eligibleUntil : Optional Time
+    requestedAt : Time
+    deadline : Time
+    compliance : Party              -- ^ deviation: pinned from the factory (holdings minted here)
+  where
+    signatory requester, ops
+
+    -- | Perform the requester-side effects of an accepted item (see `fillPoolIntent`).
+    -- Called only by the batch (controller ops), with `plan` computed by
+    -- Labs.Pool.Logic in the same transaction. Deviation (additive): `newPosition` opens
+    -- the requester's position on its first touch.
+    choice PoolIntent_Fill : FillOutcome
+      with
+        plan : FillPlan
+        batchRef : Text
+        newPosition : Optional PositionState
+      controller ops
+      do fillPoolIntent this plan batchRef newPosition
+
+    -- | Close a refused item (Lenient batch): the allocation is cancelled, so the
+    -- requester's cash is unlocked. The rejection is recorded in the batch outcome.
+    choice PoolIntent_Reject : ()
+      with
+        rejection : Rejection
+        batchRef : Text
+      controller ops
+      do
+        forA_ allocationCid \ac ->
+          exercise ac Allocation_Cancel with
+            extraArgs = metadataFromList [("batchRef", batchRef), ("intentId", intentId), ("rejection", rejection.errorId)]
+
+    -- | The requester withdraws the intent at any time before it is filled; the
+    -- allocation is cancelled (cash unlocked).
+    choice PoolIntent_Cancel : ()
+      controller requester
+      do
+        forA_ allocationCid \ac ->
+          exercise ac Allocation_Cancel with
+            extraArgs = metadataFromList [("intentId", intentId), ("reason", "cancelled")]
+
+-- | The requester-side effects of an accepted item (`PoolIntent_Fill`). Runs inside the
+-- batch (controller ops) with `plan` computed by Labs.Pool.Logic in the same transaction;
+-- the body has the requester's authority because the requester signed the intent:
+--   1. execute the allocation (full amount) -> pool-owned cash holding(s);
+--   2. burn the listed tranche holdings and re-mint the change to the requester;
+--   3. mint new tranche shares to the requester;
+--   4. pledge posted receipts (receipt archived, `PledgedReceipt` lien created);
+--   5. hand released lots back as `WarehouseReceipt`s owned by the requester;
+--   6. open the requester's `LoanPosition` on its first touch (`newPosition`).
+-- Payouts are NOT made here: they leave the pool's own cash, so the batch pays them with
+-- labs-ops's authority through the receiver's preapproval.
+-- Deviation (additive): `newPosition` is an extra argument (first touch of a position).
+fillPoolIntent : PoolIntent -> FillPlan -> Text -> Optional PositionState -> Update FillOutcome
+fillPoolIntent i plan batchRef newPosition = do
+  let meta = metadataFromList [("batchRef", batchRef), ("intentId", i.intentId)]
+  -- 1. cash in
+  cashIn <- case i.allocationCid of
+    None -> pure []
+    Some ac -> do
+      r <- exercise ac Allocation_ExecuteTransfer with extraArgs = meta
+      pure r.receiverHoldingCids
+  -- 2. burn the listed holdings, keep the change
+  let listed = opHoldingCids i.op
+  template0 <- case listed of
+    [] -> pure None
+    (c :: _) -> Some <$> fetch c
+  forA_ listed \c -> exercise c TrancheHolding_Burn
+  change <- case template0 of
+    Some h | plan.shareChange > 0.0 -> do
+      c <- create h with owner = i.requester; shares = atomsToShares plan.shareChange
+      pure [c]
+    _ -> pure []
+  -- 3. mint
+  minted <- case plan.mintTranche of
+    Some tr | plan.sharesMinted > 0.0 -> do
+      c <- create TrancheHolding with
+        ops = i.ops; owner = i.requester; poolId = i.poolId; tranche = tr
+        shares = atomsToShares plan.sharesMinted
+        generation = if tr == FirstLoss then plan.mintGeneration else 0
+        compliance = i.compliance
+      pure [c]
+    _ -> pure []
+  -- 4. pledge
+  pledged <- case i.op of
+    OpPostCollateral {positionId = pid, receiptCids} ->
+      forA receiptCids \rc -> fst <$> pledgeReceipt i.ops i.poolId pid rc
+    _ -> pure []
+  -- 5. released lots become receipts of the requester
+  receipts <- forA plan.released \rel -> create (receiptFromLot i.ops i.requester rel.lot)
+  -- 6. first touch of a position
+  posCid <- case (newPosition, opPositionId i.op) of
+    (Some st, Some pid) -> Some <$> create LoanPosition with
+      ops = i.ops; borrower = i.requester; poolId = i.poolId; positionId = pid
+      borrowShares = st.borrowShares
+      collateralHours = atomsToHours st.collateral
+      feePaidUpTo = st.feePaidUpTo
+      pledgedCids = map fst st.lots ++ pledged
+      version = 0
+    _ -> pure None
+  pure $ (outcomeOfPlan plan) with
+    createdHoldings = change ++ minted
+    createdReceipts = receipts
+    positionCid = posCid
+    cashInCids = cashIn
+    pledgedCids = pledged

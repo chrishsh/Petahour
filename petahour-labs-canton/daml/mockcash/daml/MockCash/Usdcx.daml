@@ -1,0 +1,455 @@
+-- | MockUsdcx: the PoC stand-in for the USDCx registry (BUILD_SPEC b.3).
+--
+-- Canton concepts modelled here:
+--   * A token *registry* is a set of contracts signed by the registry admin
+--     ("usdcx-admin"). The long-lived `UsdcxRules` contract is a factory: its
+--     nonconsuming choices mint, allocate, lock and transfer, so many transactions can use
+--     it in parallel without contention (a consuming factory would be a hot spot).
+--   * A holding (`UsdcxHolding`) is signed by BOTH the admin and the owner. The admin
+--     signature proves the registry issued it; the owner signature means nobody can move
+--     or reassign it without the owner's authority. Moving money therefore always needs
+--     owner authority (the controller of a choice, or authority inherited from a contract
+--     the owner signed, such as a Labs intent).
+--   * To receive a holding the receiver must also consent (it becomes a signatory). The
+--     standing consent is a *transfer preapproval* (`UsdcxPreapproval`, signed by admin and
+--     receiver). Paying someone is then a single transaction: the sender spends, the
+--     registry exercises the receiver's preapproval, and the preapproval's signatories
+--     authorise the receiver's new holding.
+--   * An *allocation* (`UsdcxAllocation`) is a CIP-56 reservation of cash for one leg of a
+--     settlement: the funds sit in a holding that is locked to the executor until
+--     `settleBefore`, so the executor can settle atomically later.
+--
+-- Labs core never imports this module. It only uses the interfaces from
+-- `petahour-labs-iface` (`CashRegistry`, `Holding`, `Allocation`, `AnyPreapproval`), so
+-- Phase 1 can replace MockUsdcx by an adapter over the real USDCx registry.
+--
+-- Error ids (shared `labs/*` table, BUILD_SPEC b.4):
+--   labs/CashInputMismatch  an input holding is not the sender's, is locked, belongs to
+--                           another registry, or a lock/preapproval does not match;
+--   labs/InsufficientCash   the inputs do not cover the amount;
+--   labs/AllocationLocked   a withdraw or a split/merge while the funds are still locked;
+--   labs/ZeroAmount         a non-positive amount;  labs/OffGrid  more than 6 decimals.
+module MockCash.Usdcx
+  ( UsdcxRules(..)
+  , UsdcxRules_Mint(..)
+  , UsdcxRules_Allocate(..)
+  , UsdcxRules_RequestPreapproval(..)
+  , UsdcxRules_LockForBid(..)
+  , UsdcxRules_SpendLocked(..)
+  , UsdcxHolding(..)
+  , UsdcxHolding_Split(..)
+  , UsdcxHolding_Merge(..)
+  , UsdcxAllocation(..)
+  , UsdcxPreapproval(..)
+  , UsdcxPreapproval_Receive(..)
+  , UsdcxPreapproval_Cancel(..)
+  , usdcxInstrumentId
+  , onGrid6
+  ) where
+
+import DA.Action (foldlA)
+import DA.Fail (FailureCategory, invalidArgument, failedPrecondition, FailureStatus(..), failWithStatus)
+import DA.Foldable (forA_)
+import DA.Numeric (cast, castAndRound)
+import DA.Time (isLedgerTimeGE)
+import qualified DA.TextMap as TextMap
+
+import Labs.Iface.Types
+import Labs.Iface.Holding
+import Labs.Iface.Allocation
+import Labs.Iface.Transfer
+
+-- ---------------------------------------------------------------------------------------
+-- Small helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | Fail with `labs/<name>`. MockCash cannot depend on `petahour-labs-core` (Labs must
+-- never depend on MockCash, and the dependency graph must stay acyclic), so it carries
+-- this three-line copy of `Labs.Errors.labsFail` for the monadic case.
+cashFail : Text -> FailureCategory -> [(Text, Text)] -> Update a
+cashFail name cat meta = failWithStatus FailureStatus with
+  errorId = "labs/" <> name
+  category = cat
+  message = name
+  meta = TextMap.fromList meta
+
+-- | `unless ok (cashFail ...)`, written out so the failure is only built when needed.
+require : Bool -> Text -> FailureCategory -> [(Text, Text)] -> Update ()
+require ok name cat meta = if ok then pure () else cashFail name cat meta
+
+-- | True when a Decimal (10 dp) has at most 6 decimals: the USDCx grid (1 atom = 1e-6 USD).
+-- Same definition as `Labs.Units.onGrid6`.
+onGrid6 : Decimal -> Bool
+onGrid6 x = cast @10 (castAndRound @6 x) == x
+
+-- | The instrument id of the registry run by `admin`.
+usdcxInstrumentId : Party -> InstrumentId
+usdcxInstrumentId admin = InstrumentId with admin; id = "USDCx"
+
+-- | A positive, on-grid amount, or a precise error.
+requireAmount : Decimal -> Update ()
+requireAmount amount = do
+  require (amount > 0.0) "ZeroAmount" invalidArgument [("amount", show amount)]
+  require (onGrid6 amount) "OffGrid" invalidArgument [("amount", show amount)]
+
+-- | Fetch spendable inputs: each must be issued by `admin`, owned by `owner` and unlocked.
+-- Returns the total. Nothing is archived here.
+fetchSpendable : Party -> Party -> [ContractId UsdcxHolding] -> Update Decimal
+fetchSpendable admin owner inputs = do
+  require (not (null inputs)) "CashInputMismatch" failedPrecondition [("inputs", "0")]
+  foldlA
+    (\acc cid -> do
+        h <- fetch cid
+        require (h.admin == admin && h.owner == owner && h.lock == None) "CashInputMismatch" failedPrecondition
+          [("expectedOwner", partyToText owner), ("owner", partyToText h.owner), ("locked", show (h.lock /= None))]
+        pure (acc + h.amount))
+    0.0 inputs
+
+-- | Archive inputs that `fetchSpendable` validated (authority: admin + owner).
+archiveAll : [ContractId UsdcxHolding] -> Update ()
+archiveAll inputs = forA_ inputs archive
+
+-- | Create the change holding for `owner` if there is a remainder.
+createChange : Party -> Party -> Decimal -> Update [ContractId UsdcxHolding]
+createChange admin owner remainder =
+  if remainder > 0.0
+    then do
+      cid <- create UsdcxHolding with admin; owner; amount = remainder; lock = None
+      pure [cid]
+    else pure []
+
+-- | Holdings may only be reorganised (split / merged) by their owner when unlocked or when
+-- the lock has expired.
+requireUnlocked : Optional Lock -> Update ()
+requireUnlocked None = pure ()
+requireUnlocked (Some l) = case l.expiresAt of
+  None -> cashFail "AllocationLocked" failedPrecondition [("reason", "lock without expiry")]
+  Some t -> do
+    expired <- isLedgerTimeGE t
+    require expired "AllocationLocked" failedPrecondition [("reason", "lock not yet expired")]
+
+-- ---------------------------------------------------------------------------------------
+-- Registry rules (factory)
+-- ---------------------------------------------------------------------------------------
+
+-- | The registry's rules contract. `readers` see it (PoC: labs-ops and members; in
+-- production the registry API hands it out by explicit disclosure).
+template UsdcxRules
+  with
+    admin : Party
+    instrumentId : InstrumentId     -- ^ InstrumentId admin "USDCx"
+    readers : [Party]
+  where
+    signatory admin
+    observer readers
+    ensure instrumentId.admin == admin
+
+    -- | Faucet / xReserve mint: the admin credits `owner`.
+    --
+    -- Deviation from BUILD_SPEC b.3 (recorded in the handoff): the choice also takes the
+    -- owner's `preapprovalCid`. A holding is signed by admin AND owner, and in Daml a
+    -- choice can only create contracts whose signatories are among its authorisers
+    -- (the rules' signatory `admin` plus the controller `admin`). The owner's consent comes
+    -- from the owner's standing preapproval, exactly as for a transfer, so the admin alone
+    -- can submit the mint (no multi-party submission across participants is needed).
+    nonconsuming choice UsdcxRules_Mint : ContractId UsdcxHolding
+      with
+        owner : Party
+        amount : Decimal
+        preapprovalCid : ContractId UsdcxPreapproval
+      controller admin
+      do
+        requireAmount amount
+        pa <- fetch preapprovalCid
+        require (pa.admin == admin && pa.receiver == owner) "CashInputMismatch" failedPrecondition
+          [("receiver", partyToText owner), ("preapprovalReceiver", partyToText pa.receiver)]
+        exercise preapprovalCid UsdcxPreapproval_Receive with amount; reference = "mint"
+
+    -- | CIP-56 allocation: lock exactly `spec.transferLeg.amount` of the sender's cash for
+    -- the executor until `settleBefore`. Inputs are archived; change goes back unlocked.
+    nonconsuming choice UsdcxRules_Allocate : ContractId UsdcxAllocation
+      with
+        sender : Party
+        inputs : [ContractId UsdcxHolding]
+        spec : AllocationSpecification
+      controller sender
+      do
+        let leg = spec.transferLeg
+        require (leg.sender == sender && leg.instrumentId == instrumentId) "CashInputMismatch" failedPrecondition
+          [("legSender", partyToText leg.sender), ("instrument", leg.instrumentId.id)]
+        requireAmount leg.amount
+        total <- fetchSpendable admin sender inputs
+        require (total >= leg.amount) "InsufficientCash" failedPrecondition
+          [("needed", show leg.amount), ("available", show total)]
+        archiveAll inputs
+        lockedCid <- create UsdcxHolding with
+          admin
+          owner = sender
+          amount = leg.amount
+          lock = Some Lock with
+            holders = [spec.settlement.executor]
+            expiresAt = Some spec.settlement.settleBefore
+            expiresAfter = None
+            context = Some ("allocation " <> spec.settlement.settlementRef <> "/" <> spec.transferLegId)
+        _ <- createChange admin sender (total - leg.amount)
+        create UsdcxAllocation with admin; spec; lockedCid
+
+    -- | The receiver's standing consent to receive USDCx from anyone, visible to `providers`
+    -- (for example labs-ops, who pays users out of the pools).
+    nonconsuming choice UsdcxRules_RequestPreapproval : ContractId UsdcxPreapproval
+      with
+        receiver : Party
+        providers : [Party]
+      controller receiver
+      do create UsdcxPreapproval with admin; receiver; providers
+
+    -- | Lock `amount` of the owner's cash to `lockHolder` until `expiresAt` (pre-funded
+    -- standing bids of liquidators). Returns the locked holding; change stays unlocked.
+    nonconsuming choice UsdcxRules_LockForBid : ContractId UsdcxHolding
+      with
+        owner : Party
+        inputs : [ContractId UsdcxHolding]
+        amount : Decimal
+        lockHolder : Party
+        expiresAt : Time
+      controller owner
+      do
+        requireAmount amount
+        total <- fetchSpendable admin owner inputs
+        require (total >= amount) "InsufficientCash" failedPrecondition
+          [("needed", show amount), ("available", show total)]
+        archiveAll inputs
+        lockedCid <- create UsdcxHolding with
+          admin
+          owner
+          amount
+          lock = Some Lock with
+            holders = [lockHolder]
+            expiresAt = Some expiresAt
+            expiresAfter = None
+            context = Some "standing bid"
+        _ <- createChange admin owner (total - amount)
+        pure lockedCid
+
+    -- | Spend part of a locked holding with the consent of owner AND lock holder, paying
+    -- `receiver` through their preapproval. Returns (receiver holding, remaining locked).
+    -- Used by `StandingBid_Fill`, where the owner's authority is inherited from the bid
+    -- contract that the owner signed.
+    nonconsuming choice UsdcxRules_SpendLocked : (ContractId UsdcxHolding, Optional (ContractId UsdcxHolding))
+      with
+        owner : Party
+        lockHolder : Party
+        lockedCid : ContractId UsdcxHolding
+        amount : Decimal
+        receiver : Party
+        preapprovalCid : ContractId UsdcxPreapproval
+      controller owner, lockHolder
+      do
+        requireAmount amount
+        h <- fetch lockedCid
+        let lockOk = case h.lock of
+              Some l -> lockHolder `elem` l.holders
+              None -> False
+        require (h.admin == admin && h.owner == owner && lockOk) "CashInputMismatch" failedPrecondition
+          [("owner", partyToText h.owner), ("lockHolder", partyToText lockHolder)]
+        require (amount <= h.amount) "InsufficientCash" failedPrecondition
+          [("needed", show amount), ("available", show h.amount)]
+        pa <- fetch preapprovalCid
+        require (pa.admin == admin && pa.receiver == receiver) "CashInputMismatch" failedPrecondition
+          [("receiver", partyToText receiver), ("preapprovalReceiver", partyToText pa.receiver)]
+        archive lockedCid
+        paidCid <- exercise preapprovalCid UsdcxPreapproval_Receive with amount; reference = "spend-locked"
+        rest <- if h.amount > amount
+          then Some <$> create h with amount = h.amount - amount
+          else pure None
+        pure (paidCid, rest)
+
+    -- CIP-56-shaped registry API used by Labs: one-step preapproved transfer.
+    interface instance CashRegistry for UsdcxRules where
+      view = CashRegistryView with admin; instrumentId
+      cashRegistry_transferPreapprovedImpl _self arg = do
+        -- 1. Inputs: sender's, unlocked, this registry's (else labs/CashInputMismatch).
+        requireAmount arg.amount
+        inputs <- mapA (asUsdcxHolding admin) arg.inputs
+        total <- fetchSpendable admin arg.sender inputs
+        -- 2. Enough cash.
+        require (total >= arg.amount) "InsufficientCash" failedPrecondition
+          [("needed", show arg.amount), ("available", show total)]
+        -- The preapproval must be this registry's and the receiver's.
+        let paCid = fromInterfaceContractId @UsdcxPreapproval arg.preapprovalCid
+        pa <- fetch paCid
+        require (pa.admin == admin && pa.receiver == arg.receiver) "CashInputMismatch" failedPrecondition
+          [("receiver", partyToText arg.receiver), ("preapprovalReceiver", partyToText pa.receiver)]
+        -- 3. Archive the inputs (sender authority from the controller, admin authority
+        --    from this contract's signatory).
+        archiveAll inputs
+        -- 4. The receiver's holding is created inside the preapproval's choice, whose
+        --    signatories (admin, receiver) authorise it.
+        recvCid <- exercise paCid UsdcxPreapproval_Receive with amount = arg.amount; reference = arg.reference
+        -- 5. Change for the sender.
+        change <- createChange admin arg.sender (total - arg.amount)
+        pure CashTransferResult with
+          receiverHoldingCid = toInterfaceContractId recvCid
+          senderChangeCids = map toInterfaceContractId change
+
+-- | Narrow an interface contract id to a MockUsdcx holding, or fail with
+-- labs/CashInputMismatch if it is another registry's holding.
+asUsdcxHolding : Party -> ContractId Holding -> Update (ContractId UsdcxHolding)
+asUsdcxHolding admin cid = do
+  r <- fetchFromInterface @UsdcxHolding cid
+  case r of
+    Some (tcid, h) | h.admin == admin -> pure tcid
+    _ -> cashFail "CashInputMismatch" failedPrecondition [("reason", "foreign holding")]
+
+-- ---------------------------------------------------------------------------------------
+-- Holdings
+-- ---------------------------------------------------------------------------------------
+
+-- | An amount of USDCx owned by `owner`, optionally locked. Signed by admin and owner.
+template UsdcxHolding
+  with
+    admin : Party
+    owner : Party
+    amount : Decimal
+    lock : Optional Lock
+  where
+    signatory admin, owner
+    observer (case lock of
+                Some l -> l.holders
+                None -> [])
+    ensure amount > 0.0 && onGrid6 amount
+
+    interface instance Holding for UsdcxHolding where
+      view = HoldingView with
+        owner
+        instrumentId = usdcxInstrumentId admin
+        amount
+        lock
+        meta = emptyMetadata
+
+    -- | Split off `splitAmount`; returns (split part, rest). Refused while locked.
+    choice UsdcxHolding_Split : (ContractId UsdcxHolding, ContractId UsdcxHolding)
+      with
+        splitAmount : Decimal
+      controller owner
+      do
+        requireUnlocked lock
+        requireAmount splitAmount
+        require (splitAmount < amount) "InsufficientCash" failedPrecondition
+          [("needed", show splitAmount), ("available", show amount)]
+        a <- create this with amount = splitAmount; lock = None
+        b <- create this with amount = amount - splitAmount; lock = None
+        pure (a, b)
+
+    -- | Merge other unlocked holdings of the same owner and registry into one.
+    choice UsdcxHolding_Merge : ContractId UsdcxHolding
+      with
+        otherCids : [ContractId UsdcxHolding]
+      controller owner
+      do
+        requireUnlocked lock
+        total <- foldlA
+          (\acc cid -> do
+              h <- fetch cid
+              require (h.admin == admin && h.owner == owner) "CashInputMismatch" failedPrecondition
+                [("owner", partyToText h.owner)]
+              requireUnlocked h.lock
+              archive cid
+              pure (acc + h.amount))
+          amount otherCids
+        create this with amount = total; lock = None
+
+-- ---------------------------------------------------------------------------------------
+-- Allocations (CIP-56)
+-- ---------------------------------------------------------------------------------------
+
+-- | Cash reserved for one settlement leg. The backing holding is locked to the executor.
+template UsdcxAllocation
+  with
+    admin : Party
+    spec : AllocationSpecification
+    lockedCid : ContractId UsdcxHolding
+  where
+    signatory admin, spec.transferLeg.sender
+    observer spec.settlement.executor, spec.transferLeg.receiver
+
+    interface instance Allocation for UsdcxAllocation where
+      view = AllocationView with
+        allocation = spec
+        holdingCids = [toInterfaceContractId lockedCid]
+        meta = emptyMetadata
+
+      -- Settle: the locked funds become the receiver's (unlocked) holding.
+      allocation_executeTransferImpl _self _arg = do
+        h <- allocationHolding this
+        archive lockedCid
+        recv <- create UsdcxHolding with
+          admin
+          owner = spec.transferLeg.receiver
+          amount = h.amount
+          lock = None
+        pure Allocation_ExecuteTransferResult with
+          receiverHoldingCids = [toInterfaceContractId recv]
+          meta = emptyMetadata
+
+      -- Mutual abort: unlock the funds back to the sender.
+      allocation_cancelImpl _self _arg = unlockToSender this
+
+      -- Unilateral exit by the sender, only once the settlement window has closed.
+      allocation_withdrawImpl _self _arg = do
+        closed <- isLedgerTimeGE spec.settlement.settleBefore
+        require closed "AllocationLocked" failedPrecondition
+          [("settleBefore", show spec.settlement.settleBefore)]
+        unlockToSender this
+
+-- | The allocation's backing holding; it must still match the specification.
+allocationHolding : UsdcxAllocation -> Update UsdcxHolding
+allocationHolding a = do
+  h <- fetch a.lockedCid
+  require (h.admin == a.admin && h.owner == a.spec.transferLeg.sender && h.amount == a.spec.transferLeg.amount)
+    "CashInputMismatch" failedPrecondition [("reason", "allocation holding does not match the leg")]
+  pure h
+
+-- | Archive the locked holding and give the sender an unlocked one of the same amount.
+-- Authority: the allocation's signatories (admin, sender) are the holding's signatories.
+unlockToSender : UsdcxAllocation -> Update ()
+unlockToSender a = do
+  h <- allocationHolding a
+  archive a.lockedCid
+  _ <- create UsdcxHolding with admin = a.admin; owner = a.spec.transferLeg.sender; amount = h.amount; lock = None
+  pure ()
+
+-- ---------------------------------------------------------------------------------------
+-- Transfer preapprovals
+-- ---------------------------------------------------------------------------------------
+
+-- | The receiver's standing consent to receive USDCx. Signed by admin and receiver;
+-- visible to `providers`, who may therefore reference it in their transactions.
+template UsdcxPreapproval
+  with
+    admin : Party
+    receiver : Party
+    providers : [Party]
+  where
+    signatory admin, receiver
+    observer providers
+
+    interface instance AnyPreapproval for UsdcxPreapproval where
+      view = PreapprovalView with admin; receiver; providers
+
+    -- | Credit the receiver. Only the registry admin can call it, from inside the
+    -- registry's own transfer / mint choices; the preapproval's signatories (admin,
+    -- receiver) authorise the new holding.
+    nonconsuming choice UsdcxPreapproval_Receive : ContractId UsdcxHolding
+      with
+        amount : Decimal
+        reference : Text
+      controller admin
+      do
+        requireAmount amount
+        create UsdcxHolding with admin; owner = receiver; amount; lock = None
+
+    -- | The receiver withdraws the consent.
+    choice UsdcxPreapproval_Cancel : ()
+      controller receiver
+      do pure ()

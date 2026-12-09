@@ -1,0 +1,62 @@
+%% Petahour Labs on Canton - implementation plan, phases P0 to P4, gates G0 to G4, LSU windows (dated from 2026-12-07).
+%% Embedded verbatim in docs/06_implementation_plan.md; make docs-check requires the two to be identical.
+%% Durations are calendar days ("5d" from a Monday ends on the Friday). Gate bars are the EARLIEST dates, not commitments.
+%% Task titles avoid colons, hashes and semicolons because the Mermaid gantt grammar reserves them.
+gantt
+    title Petahour Labs on Canton - phases, gates and LSU windows (from 2026-12-07)
+    dateFormat YYYY-MM-DD
+    axisFormat %Y-%m
+
+    section Calendar constraints
+    GS upgrade to Splice 0.10.5 (min validator version) :milestone, c0, 2026-12-07, 0d
+    PV37 freeze from 1400 UTC, LSU on 12-12             :crit, c1, 2026-12-11, 2d
+    Holiday buffer (slack, not a stop)                  :c2, 2026-12-24, 9d
+    Splice 0.11 on MainNet                              :milestone, c3, 2027-01-18, 0d
+    No DevNet deployments (PV38 window)                 :crit, c4, 2027-02-04, 6d
+    PV38 freeze from 1400 UTC, LSU on 02-06             :crit, c5, 2027-02-05, 2d
+
+    section P0 PoC (local only)
+    E2 atoms, crypto and vectors                        :p0a, 2026-12-07, 5d
+    E3 Makefile, scripts and skeletons                  :p0b, 2026-12-07, 5d
+    E1 DAR v0 (b.1 to b.8 plus governance)              :p0c, 2026-12-07, 12d
+    E2 reference pool, traces v1, World stub            :p0d, 2026-12-11, 13d
+    E3 notebook and docs                                :p0e, 2026-12-11, 34d
+    E1 DAR v1 (all of section b)                        :p0f, 2026-12-19, 21d
+    E2 simulator, handlers, World frozen                :p0g, 2026-12-24, 16d
+    Integration, trace parity, notebook run             :p0h, 2027-01-08, 6d
+    Interface vectors and skeletons                     :milestone, m1, 2026-12-11, 0d
+    DAR v0 and manifest                                 :milestone, m2, 2026-12-18, 0d
+    Reference pool complete                             :milestone, m3, 2026-12-23, 0d
+    DAR v1 and World frozen                             :milestone, m4, 2027-01-08, 0d
+    Code freeze                                         :milestone, m5, 2027-01-13, 0d
+
+    section P1 DevNet and labs-shadow
+    DevNet validator and Labs DARs                      :p1a, 2027-01-18, 17d
+    labs-shadow 4-node CantonBFT (3.8 bundle)           :p1b, 2027-01-18, 19d
+    Daml source-mutation tooling                        :p1c, 2027-01-25, 40d
+    B6 rehearsal against PV38 on labs-shadow            :p1d, 2027-02-01, 12d
+    B1 and B3 on labs-shadow                            :p1e, 2027-02-08, 19d
+    B2 on DevNet                                        :p1f, 2027-02-10, 17d
+    B4 and B5 on labs-shadow                            :p1g, 2027-02-22, 17d
+    P1 exit (B1 and B2 within 30 pct, B4 under 15 min)  :milestone, m6, 2027-03-12, 0d
+
+    section P2 TestNet
+    TestNet with Sepolia USDCx                          :p2a, 2027-03-15, 33d
+    External Daml audit                                 :p2b, 2027-03-15, 47d
+    Legal (entity, Taiwan VASA, bailment template)      :p2c, 2027-03-15, 47d
+    Ops readiness (3 validators, 3 KMS, on-call)        :p2d, 2027-03-15, 108d
+    B6 LSU drill (gate run)                             :p2e, 2027-05-03, 26d
+
+    section P3 Limited MainNet
+    One pool, capped book, preapproved payouts only     :p3a, 2027-07-01, 184d
+    Post-launch review (placeholder date)               :milestone, m7, 2027-12-31, 0d
+
+    section P4 labs-sync (gated)
+    labs-sync with 7 sequencers (only if G3 passes)     :p4a, 2027-07-01, 184d
+
+    section Gates (earliest)
+    G0 PoC acceptance                                   :crit, milestone, g0, 2027-01-15, 0d
+    G1 audit, mutation bar, B1 and B2                   :crit, milestone, g1, 2027-04-30, 0d
+    G2 legal                                            :crit, milestone, g2, 2027-04-30, 0d
+    G4 ops readiness                                    :crit, milestone, g4, 2027-06-30, 0d
+    G3 labs-sync trigger (not before Q3 2027)           :crit, milestone, g3, 2027-07-01, 0d

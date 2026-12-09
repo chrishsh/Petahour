@@ -1,0 +1,52 @@
+-- | Batch vocabulary (BUILD_SPEC b.9.10): the module batchers and tests import.
+--
+-- The batch algorithm itself lives with the contract it rolls forward
+-- (`Labs.Pool.Ledger.runBatch`, run by `PoolLedger_ApplyBatch` / `PoolLedger_Escape`);
+-- deviation: the types are DEFINED there too (a Daml template's choice types must be
+-- visible where the template is defined, and the ledger's choices take `BatchArgs` and
+-- return `BatchResult`). This module re-exports them under the spec's module name and adds
+-- small helpers for building batches.
+--
+-- How a batch is ordered (checked by the ledger, labs/BatchOrderViolation otherwise):
+--   1. class: cures (repay, post collateral), liquidations, deposits, releases, borrows,
+--      redeems, housekeeping (`Labs.Pool.IntentOp.opClass`);
+--   2. inside a class, FIFO by the intent's `requestedAt`, then by `intentId`;
+--   3. housekeeping items last, in their batch position (`housekeepingOrderKey`).
+-- `sortItems` sorts (key, item) pairs into that order; a batcher computes each intent's
+-- key from its view with `intentOrderKey`.
+module Labs.Pool.Batch
+  ( -- * Re-exported vocabulary (Labs.Pool.Ledger, Labs.Pool.IntentOp)
+    BatchItem(..)
+  , Housekeeping(..)
+  , BatchArgs(..)
+  , ItemOutcome(..)
+  , BatchResult(..)
+  , FillOutcome(..)
+  , OrderKey
+  , intentOrderKey
+  , housekeepingOrderKey
+    -- * Helpers
+  , intentItem
+  , sortItems
+  , outcomeRef
+  ) where
+
+import DA.List (sortOn)
+import Labs.Iface.Transfer (AnyPreapproval)
+import Labs.Pool.Intent
+import Labs.Pool.Ledger
+import Labs.Pool.Position (LoanPosition)
+
+-- | A batch item for intent `cid`.
+intentItem : ContractId PoolIntent -> Optional (ContractId LoanPosition) -> Optional (ContractId AnyPreapproval) -> BatchItem
+intentItem intentCid positionCid payoutPreapproval = ItemIntent with intentCid; positionCid; payoutPreapproval
+
+-- | Sort keyed items into the ledger's order (stable: equal keys keep their order).
+sortItems : [(OrderKey, BatchItem)] -> [BatchItem]
+sortItems = map snd . sortOn fst
+
+-- | The `ref` of an outcome (intent id, or "hk:<index>").
+outcomeRef : ItemOutcome -> Text
+outcomeRef o = case o of
+  Filled {ref} -> ref
+  Rejected {ref} -> ref

@@ -1,0 +1,116 @@
+-- | T-ATT (BUILD_SPEC c.2): federation-signed pod attestations in the Petahour core stub
+-- (`Petahour.Passport.AttestationState` / `PodAttestation`).
+--
+-- Canton / Daml concepts exercised here:
+--   * `AttestationState` is a per-passport *allocator* contract: recording an attestation
+--     consumes it and creates its successor with `lastIssuedAt` advanced. This is how a
+--     monotonic counter is kept on a UTXO ledger (no mutable storage), and it is what
+--     makes replays fail (`AttestationReplay`).
+--   * The 2-of-3 quorum is verified on the ledger, in the choice and again in the
+--     `ensure` of `PodAttestation`, with the same canonical-message scheme as the TCPI feed.
+--   * `isLedgerTimeGE issuedAt` bounds the signed timestamp by ledger time without reading
+--     the clock (`FutureAsOf`).
+module Test.Attestation where
+
+import Daml.Script
+import DA.Action (when)
+import DA.Foldable (forA_)
+import DA.Crypto.Text (toHex)
+import DA.Time (addRelTime, days)
+
+import Petahour.Crypto
+import Petahour.Passport
+import Test.Setup
+import Test.Vectors
+
+-- | Fresh attestation fields for a passport, issued at the current static time and valid
+-- for 30 days. (A function, not a bare `Script` value: `dpm test` runs those as tests.)
+freshFields : Text -> Script AttestationFields
+freshFields passportId = do
+  now <- getTime
+  pure (defaultAttestationFields passportId now (addRelTime now (days 30)))
+
+-- | T-ATT-01: issuedAt <= lastIssuedAt -> AttestationReplay (the setup recorded `start`).
+t_att_01_replayRejected : Script ()
+t_att_01_replayRejected = script do
+  w <- setupBase ""
+  advance 3600
+  let replay = defaultAttestationFields passportP1 start (addRelTime start (days 30))
+  _ <- expectLabsError "AttestationReplay" (tryRecordAttestation w replay [0, 2])
+  _ <- expectLabsError "AttestationReplay" (tryRecordAttestation w (replay with issuedAt = plusSeconds start (-1)) [0, 2])
+  -- a later issuedAt is accepted and advances the allocator
+  f <- freshFields passportP1
+  _ <- expectOk "fresh attestation" (tryRecordAttestation w f [0, 2])
+  (_, st) <- currentAttestationState w passportP1
+  assertEqual "lastIssuedAt advanced" (Some f.issuedAt) st.lastIssuedAt
+
+-- | T-ATT-02: validUntil <= issuedAt -> BadValidity.
+t_att_02_badValidity : Script ()
+t_att_02_badValidity = script do
+  w <- setupBase ""
+  advance 3600
+  f <- freshFields passportP1
+  _ <- expectLabsError "BadValidity" (tryRecordAttestation w (f with validUntil = f.issuedAt) [0, 2])
+  _ <- expectLabsError "BadValidity" (tryRecordAttestation w (f with validUntil = plusSeconds f.issuedAt (-1)) [0, 2])
+  pure ()
+
+-- | T-ATT-03: issuedAt later than ledger time -> FutureAsOf.
+t_att_03_futureIssuedAt : Script ()
+t_att_03_futureIssuedAt = script do
+  w <- setupBase ""
+  advance 3600
+  f <- freshFields passportP1
+  let future = f with issuedAt = plusSeconds f.issuedAt 1; validUntil = plusSeconds f.validUntil 1
+  _ <- expectLabsError "FutureAsOf" (tryRecordAttestation w future [0, 2])
+  pure ()
+
+-- | T-ATT-04: one signature (or two from the same signer) -> QuorumNotMet; a PodAttestation
+-- with one signature cannot even be created directly by the registry (template `ensure`).
+t_att_04_quorumRequired : Script ()
+t_att_04_quorumRequired = script do
+  w <- setupBase ""
+  advance 3600
+  f <- freshFields passportP1
+  _ <- expectLabsError "QuorumNotMet" (tryRecordAttestation w f [1])
+  _ <- expectLabsError "QuorumNotMet" (tryRecordAttestation w f [3, 0])   -- key 3 is not in the keyset
+  sigs <- signText [0] (attestationMessageOf f w.keyset)
+  expectPreconditionFailure "forged PodAttestation" $ trySubmit w.petahourRegistry $ createCmd PodAttestation with
+    registry = w.petahourRegistry
+    readers = []
+    passportId = f.passportId
+    measurementHash = f.measurementHash
+    eatHash = f.eatHash
+    nonce = f.nonce
+    issuedAt = f.issuedAt
+    validUntil = f.validUntil
+    keyset = w.keyset
+    universeId = f.universeId
+    sigs
+  _ <- expectOk "keys 1 and 2" (tryRecordAttestation w f [1, 2])
+  pure ()
+
+-- | T-ATT-05: every Python-signed case of `attestation_vectors.json` gives the expected
+-- result in Daml (canonical message, SHA-256, secp256k1 DER/SPKI). As for T-ORA-14 the
+-- `high_s` case is accepted by SDK 3.7.5.
+t_att_05_pythonSignedVectorsVerify : Script ()
+t_att_05_pythonSignedVectorsVerify = script do
+  assertTrue "at least 10 attestation cases" (length attCases >= 10)
+  -- The attestation vectors use their own keysetId (same three demo keys), and the keyset
+  -- hash is bound into every message: a signature for one keyset is useless for another.
+  assertEqual "attestation keyset hash" attVectorKeysetHash (keysetHash attVectorKeyset)
+  assertEqual "same keys as the TCPI federation" vectorKeyset.keys attVectorKeyset.keys
+  forA_ attCases \c -> do
+    f <- case c.fields of
+      AttSig f -> pure f
+      TcpiSig _ -> abort (c.name <> ": not an attestation case")
+    let msg = attestationMessageOf f attVectorKeyset
+        ok = quorumOk (toHex msg) c.sigs attVectorKeyset
+    assertEqual (c.name <> ": canonical message") c.message msg
+    assertEqual (c.name <> ": message sha256") c.msgSha256 (sha256Text msg)
+    case c.expect of
+      "ok" -> assertTrue (c.name <> ": expected ok") ok
+      "either" -> do
+        debug (c.name <> ": secp256k1 verdict = " <> show ok)
+        when (c.name == "high_s") $ assertTrue "high_s accepted (observed SDK 3.7.5 behaviour)" ok
+      e | e == "labs/QuorumNotMet" -> assertTrue (c.name <> ": expected QuorumNotMet") (not ok)
+        | otherwise -> abort (c.name <> ": unknown expectation " <> e)

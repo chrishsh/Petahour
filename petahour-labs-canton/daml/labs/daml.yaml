@@ -1,0 +1,15 @@
+# Petahour Labs core: atom kernel, units, time, errors, and (later stages) governance,
+# membership, receipts and the pool ledger. Depends only on iface (for cash) and core-stub.
+sdk-version: 3.7.5
+name: petahour-labs-core
+version: 0.1.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../iface/.daml/dist/petahour-labs-iface-0.1.0.dar
+  - ../core-stub/.daml/dist/petahour-core-stub-0.1.0.dar
+build-options:
+  - --ghc-option=-Wunused-binds
+  - --ghc-option=-Wunused-matches

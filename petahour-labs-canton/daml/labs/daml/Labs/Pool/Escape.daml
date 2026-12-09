@@ -1,0 +1,81 @@
+-- | The escape lanes (BUILD_SPEC b.9.9 / b.9.10): what users can still do when the
+-- batcher stops.
+--
+-- The liveness problem. A pool has ONE writer: only `BatcherDelegation.Batch_Apply`
+-- rolls `PoolLedger` forward (Labs.Pool.Ledger explains why). If the batcher crashes, is
+-- censored or simply turns hostile, nothing moves: borrowers could not repay before their
+-- position became unhealthy, lenders could not leave, Petahour's licence could not be
+-- paid. On Ethereum a user can always send a transaction to the vault; on Canton a user
+-- cannot exercise a choice on a contract it does not control.
+--
+-- The escape lane. `PoolLedger_Escape` (on `PoolLedger`, controller = the intent's
+-- requester) lets the requester of a RISK-REDUCING intent apply that intent alone, as a
+-- one-item Strict batch, once no batch has run for `escapeGrace` (2 days). Its body runs
+-- the very same batch algorithm (`runBatch`), with labs-ops's authority because labs-ops
+-- signs the ledger; the requester supplies the batch arguments and the explicitly
+-- disclosed contracts the batch reads. Lanes (`EscapeLane`):
+--   * `LaneSettle`      OpSettle: anyone settles the vault (interest, losses, fees);
+--   * `LaneRepay`       OpRepay: a borrower repays directly (no price needed);
+--   * `LaneForceSweep`  OpPayLicence submitted by Petahour: the licence that is due is
+--                       swept to Petahour even if Labs stopped batching;
+--   * `LaneExit`        senior / first-loss withdraw and redeem, collateral withdrawal;
+--   * `LaneLiquidate`   OpLiquidate (a liquidator protects the lenders).
+-- A borrow, a deposit or a curator move is NOT risk-reducing: it gets labs/EscapeNotOpen.
+-- The fifth exit needs no lane at all: an intent nobody applied can always be withdrawn
+-- by its requester (`PoolIntent_Cancel`, which cancels the cash allocation), and once
+-- the allocation's `settleBefore` passed the registry lets the sender withdraw the locked
+-- cash without labs-ops ("cancel after deadline").
+--
+-- The checks, in order (labs/EscapeNotOpen with a `reason`):
+--   notRiskReducing            the op has no lane;
+--   batcherLive                ledger time <= lastBatchAt + escapeGrace (time is checked
+--                              with `isLedgerTimeGT`, so the boundary second is closed);
+--   oneStrictItemOfThisIntent  the batch must be exactly [this intent] in Strict mode.
+-- This module holds the pure part; the choice itself lives on `PoolLedger`
+-- (Labs.Pool.Ledger) because a choice must be declared with its template.
+module Labs.Pool.Escape
+  ( EscapeLane(..)
+  , escapeLaneOf
+  , escapeOpensAt
+  , requireEscapeLane
+  ) where
+
+import DA.Time (RelTime, addRelTime)
+
+import Labs.Errors
+import Labs.Pool.IntentOp (IntentOp(..), isRiskReducing, opName)
+
+-- | Which escape lane an operation uses.
+data EscapeLane
+  = LaneSettle
+  | LaneRepay
+  | LaneForceSweep
+  | LaneExit
+  | LaneLiquidate
+  deriving (Eq, Show)
+
+-- | The lane of an operation, or None when it may not escape the batcher. Kept equal to
+-- `Labs.Pool.IntentOp.isRiskReducing` (the escape test suite checks both).
+escapeLaneOf : IntentOp -> Optional EscapeLane
+escapeLaneOf op = case op of
+  OpSettle -> Some LaneSettle
+  OpRepay {} -> Some LaneRepay
+  OpPayLicence -> Some LaneForceSweep
+  OpSeniorWithdraw {} -> Some LaneExit
+  OpSeniorRedeem {} -> Some LaneExit
+  OpFirstLossWithdraw {} -> Some LaneExit
+  OpFirstLossRedeem {} -> Some LaneExit
+  OpWithdrawCollateral {} -> Some LaneExit
+  OpLiquidate {} -> Some LaneLiquidate
+  _ -> None
+
+-- | The first instant at which the escape lane is open is strictly AFTER this time:
+-- lastBatchAt + escapeGrace (open iff ledger time > escapeOpensAt).
+escapeOpensAt : Time -> RelTime -> Time
+escapeOpensAt lastBatchAt grace = addRelTime lastBatchAt grace
+
+-- | labs/EscapeNotOpen (reason notRiskReducing) unless the op has a lane.
+requireEscapeLane : IntentOp -> Update EscapeLane
+requireEscapeLane op = case escapeLaneOf op of
+  Some lane | isRiskReducing op -> pure lane
+  _ -> labsFailM "EscapeNotOpen" (categoryOf "EscapeNotOpen") [("reason", "notRiskReducing"), ("op", opName op)]

@@ -1,0 +1,505 @@
+-- | GPU-hour warehouse receipts, the physical-capacity registry and direct pledge
+-- (BUILD_SPEC b.8). Port of the Solidity `GPUWarehouseReceipt` (ERC-1155 receipts with a
+-- per-passport capacity cap) WITHOUT the `GPUReceiptWrapper`.
+--
+-- Why no wrapper: on EVM the wrapper turned receipts into an ERC-20 because Morpho only
+-- accepts ERC-20 collateral. Its defects (edge 3): units were fungible across expiries,
+-- expired units kept their value, and anyone holding units could unwrap ANY receipt. In
+-- Daml a loan position can hold heterogeneous liens directly, so a pledged receipt keeps
+-- its passport, expiry and bailment provenance (`PledgedReceipt`), a partial seizure splits
+-- the lien with a clean title chain, and each operation needs one contract and one
+-- transaction less. Parity holds because collateral is still counted in hour atoms
+-- (1e18 per GPU-hour), exactly like wrapped units: a 100 h receipt is 100e18 atoms.
+--
+-- Canton/Daml concepts:
+--   * Allocators instead of contract keys. Daml 3.x on Canton has no global uniqueness
+--     for contract keys, so "one registry entry per passport" is enforced by an
+--     allocator: `PassportIndex` (one ops-signed contract holding the set of registered
+--     passport ids) creates exactly one `CapacityRegistry` per id and refuses duplicates
+--     (labs/AlreadyRegistered).
+--   * Archive-and-replace. Contracts are immutable; the capacity counter is "updated" by
+--     archiving the registry entry and creating its successor in the same transaction, so
+--     two concurrent mints against one passport cannot both succeed (the second one finds
+--     its input archived and is rejected by the synchronizer: contention, not over-pledge).
+--   * Two signatories. A receipt is signed by the registry (`labs-ops`) AND its owner:
+--     ops vouches for the capacity behind it, the owner for holding it. Neither can move it
+--     alone; every movement goes through a choice whose body carries both authorities.
+--   * Explicit time. `Issuer_ApproveMint` takes `mintTime` in whole seconds and only
+--     bounds ledger time around it (`requireLedgerTimeNear`), like the pool's batch time.
+module Labs.Receipts
+  ( PassportIndex(..)
+  , PassportIndex_Register(..)
+  , CapacityRegistry(..)
+  , BailmentRecord(..)
+  , ReceiptMintRequest(..)
+  , MintRequest_Cancel(..)
+  , MintRequest_Fill(..)
+  , IssuerDelegation(..)
+  , Issuer_ApproveMint(..)
+  , WarehouseReceipt(..)
+  , Receipt_OfferTransfer(..)
+  , Receipt_Split(..)
+  , ReceiptTransferOffer(..)
+  , ReceiptOffer_Accept(..)
+  , ReceiptOffer_Withdraw(..)
+  , PledgedReceipt(..)
+  , Pledged_Release(..)
+  , PledgedLot(..)
+  , attestationMaxAgeSeconds
+  , physicalCapacityHours
+  , availableHours
+  , receiptInstrumentId
+  , splitId
+  , lotOf
+  , receiptFromLot
+  , pledgeReceipt
+  , checkPostable
+  ) where
+
+import DA.Action (unless, when)
+import qualified DA.Set as Set
+
+import Labs.Iface.Holding
+import Labs.Iface.Types
+import Petahour.Passport (ComputePassport(..), PodAttestation(..), isAttested)
+import Labs.Errors
+import Labs.Membership
+import Labs.Time
+import Labs.Types
+import Labs.Units (viewAmount18)
+
+-- | Hardened H5: an attestation older than one hour at mint is stale.
+attestationMaxAgeSeconds : Int
+attestationMaxAgeSeconds = 3600
+
+-- ---------------------------------------------------------------------------------------
+-- Passport index (allocator) and capacity registry
+-- ---------------------------------------------------------------------------------------
+
+-- | The allocator of capacity registries: the set of passport ids Labs accepts receipts
+-- against. Registering a passport is an `OpsRules` vote (`RegisterPassport`).
+template PassportIndex
+  with
+    ops : Party
+    registered : Set.Set Text
+  where
+    signatory ops
+
+    -- | Register a passport: replace the index and create its `CapacityRegistry` with
+    -- nothing encumbered. A second registration -> labs/AlreadyRegistered.
+    choice PassportIndex_Register : (ContractId PassportIndex, ContractId CapacityRegistry)
+      with
+        passportId : Text
+      controller ops
+      do
+        when (Set.member passportId registered) $
+          labsFailM "AlreadyRegistered" failedPrecondition [("passportId", passportId)]
+        idx <- create this with registered = Set.insert passportId registered
+        reg <- create CapacityRegistry with ops; passportId; encumberedHours = 0; receiptsIssued = 0
+        pure (idx, reg)
+
+-- | Hours already promised against one passport. Solidity parity (edge 1): the encumbered
+-- count is never released, not even when a receipt expires or is burned.
+template CapacityRegistry
+  with
+    ops : Party
+    passportId : Text
+    encumberedHours : Int
+    receiptsIssued : Int
+  where
+    signatory ops
+    ensure encumberedHours >= 0 && receiptsIssued >= 0
+
+-- | floor(gpuCount x (expiry - mintTime) / 3600): the GPU-hours the passport's hardware
+-- can physically deliver before the receipt expires (whole seconds).
+physicalCapacityHours : Int -> Time -> Time -> Int
+physicalCapacityHours gpuCount mintTime expiry =
+  floorDivPos (gpuCount * (toSeconds expiry - toSeconds mintTime)) 3600
+  where floorDivPos a b = if a <= 0 then 0 else a / b
+
+-- | max 0 (physical - encumbered).
+availableHours : Int -> Int -> Int
+availableHours physical encumbered = max 0 (physical - encumbered)
+
+-- ---------------------------------------------------------------------------------------
+-- Bailment and the mint request
+-- ---------------------------------------------------------------------------------------
+
+-- | The custodian's record that the host's GPU time is held in bailment (warehouse law).
+-- `bailmentHash` = sha256 of the canonical JSON {passportId, host, gpuHours, expiry,
+-- location} (mock custodian, d.5).
+template BailmentRecord
+  with
+    custodian : Party
+    readers : [Party]
+    passportId : Text
+    host : Party
+    gpuHours : Int
+    expiry : Time
+    bailmentHash : Text
+    location : Text
+  where
+    signatory custodian
+    observer readers
+
+-- | A host asks Labs to issue a receipt. Signed by the host (its consent to own the
+-- receipt); ops observes it so the issuer can act on it.
+template ReceiptMintRequest
+  with
+    host : Party
+    ops : Party
+    requestId : Text
+    passportId : Text
+    sku : Text
+    gpuHours : Int
+    expiry : Time
+    bailmentCid : ContractId BailmentRecord
+  where
+    signatory host
+    observer ops
+    ensure gpuHours > 0
+
+    choice MintRequest_Cancel : ()
+      controller host
+      do pure ()
+
+    -- | Create the receipt. The body has the host's authority (signatory of the request)
+    -- and ops's (controller), exactly the two signatories of a `WarehouseReceipt`.
+    -- Only reachable through `Issuer_ApproveMint`, which runs every check first.
+    -- `compliance` is the pinned compliance party (deviation D-2) recorded on the receipt.
+    choice MintRequest_Fill : ContractId WarehouseReceipt
+      with
+        receiptId : Text
+        custodian : Party
+        bailmentHash : Text
+        compliance : Party
+      controller ops
+      do
+        create WarehouseReceipt with
+          registry = ops
+          owner = host
+          custodian
+          compliance
+          receiptId
+          passportId
+          sku
+          gpuHours = intToNumeric gpuHours
+          expiry
+          bailmentHash
+
+-- ---------------------------------------------------------------------------------------
+-- Issuer delegation: the only door to a new receipt
+-- ---------------------------------------------------------------------------------------
+
+-- | ops delegates receipt issuance to `labs-issuer`. Created and toggled by `OpsRules`
+-- votes. Deviation D-2: `compliance` and `passportRegistry` pin the parties whose
+-- credentials and passports/attestations are trusted, so a compromised issuer cannot
+-- feed in self-made contracts.
+template IssuerDelegation
+  with
+    ops : Party
+    issuer : Party
+    active : Bool
+    mode : Mode
+    universeId : Text
+    compliance : Party
+    passportRegistry : Party
+  where
+    signatory ops
+    observer issuer
+
+    -- | Approve a mint request. Checks in Solidity order (BUILD_SPEC b.8):
+    --   0. whole-second mintTime near ledger time (labs/LedgerTimeSkew); active
+    --      (labs/DelegationInactive)
+    --   1. expiry <= mintTime                                       -> labs/BadExpiry
+    --   2. passport not attested at mintTime (suspended, expired attestation, wrong
+    --      passport or untrusted registry)                          -> labs/NotAttested
+    --      Hardened only: mintTime - att.issuedAt > 3600 s           -> labs/AttestationStale
+    --   3. passport sku /= request sku                              -> labs/SkuMismatch
+    --   4. gpuHours > max 0 (physical - encumbered)                 -> labs/ExceedsPhysicalCapacity
+    --   5. host not eligible at mintTime                            -> labs/NotEligible
+    --   6. bailment passportId/host/hours/expiry mismatch           -> labs/BailmentMismatch
+    -- Effects: the capacity entry is replaced (encumbered += gpuHours, receiptsIssued += 1)
+    -- and the request is filled, creating the receipt owned by the host.
+    nonconsuming choice Issuer_ApproveMint : ContractId WarehouseReceipt
+      with
+        requestCid : ContractId ReceiptMintRequest
+        capacityCid : ContractId CapacityRegistry
+        passportCid : ContractId ComputePassport
+        attestationCid : ContractId PodAttestation
+        credentialCid : ContractId LabsMember
+        freezeCid : ContractId FreezeList
+        mintTime : Time
+        receiptId : Text
+      controller issuer
+      do
+        -- 0. time and delegation state
+        assertWholeSeconds mintTime
+        requireLedgerTimeNear mintTime
+        labsRequire active "DelegationInactive" invalidArgument [("issuer", partyToText issuer)]
+        req <- fetch requestCid
+        labsRequire (req.ops == ops) "BailmentMismatch" failedPrecondition [("reason", "requestForAnotherRegistry")]
+        -- 1. expiry
+        labsRequire (req.expiry > mintTime) "BadExpiry" failedPrecondition
+          [("expiry", show (microsOf req.expiry)), ("mintTime", show (microsOf mintTime))]
+        -- 2. attestation (isAttested: same passport, not suspended, mintTime <= validUntil)
+        passport <- fetch passportCid
+        att <- fetch attestationCid
+        let trusted = passport.registry == passportRegistry && att.registry == passportRegistry
+                      && passport.passportId == req.passportId && att.universeId == universeId
+        labsRequire (trusted && isAttested passport att mintTime) "NotAttested" failedPrecondition
+          [ ("passportId", req.passportId), ("suspended", show passport.suspended)
+          , ("validUntil", show (microsOf att.validUntil)), ("trusted", show trusted) ]
+        when (mode == Hardened) $ do
+          let age = if att.issuedAt > mintTime then 0 else secondsBetween att.issuedAt mintTime
+          labsRequire (age <= attestationMaxAgeSeconds) "AttestationStale" failedPrecondition
+            [("age", show age), ("maxAge", show attestationMaxAgeSeconds)]
+        -- 3. sku
+        labsRequire (passport.sku == req.sku) "SkuMismatch" failedPrecondition
+          [("passportSku", passport.sku), ("requestSku", req.sku)]
+        -- 4. physical capacity
+        cap <- fetch capacityCid
+        labsRequire (cap.ops == ops && cap.passportId == req.passportId) "NotAttested" failedPrecondition
+          [("reason", "capacityRegistryOfAnotherPassport"), ("passportId", req.passportId)]
+        let physical = physicalCapacityHours passport.gpuCount mintTime req.expiry
+            available = availableHours physical cap.encumberedHours
+        labsRequire (req.gpuHours <= available) "ExceedsPhysicalCapacity" failedPrecondition
+          [("requested", show req.gpuHours), ("available", show available)]
+        -- 5. the host (recipient) must be an eligible member at mintTime
+        requireEligibleAt ops compliance req.host credentialCid freezeCid mintTime
+        -- 6. bailment
+        b <- fetch req.bailmentCid
+        labsRequire (b.passportId == req.passportId && b.host == req.host
+                     && b.gpuHours >= req.gpuHours && b.expiry == req.expiry) "BailmentMismatch" failedPrecondition
+          [ ("bailmentHours", show b.gpuHours), ("requested", show req.gpuHours)
+          , ("bailmentExpiry", show (microsOf b.expiry)), ("expiry", show (microsOf req.expiry)) ]
+        -- effects
+        archive capacityCid
+        _ <- create cap with encumberedHours = cap.encumberedHours + req.gpuHours
+                             receiptsIssued = cap.receiptsIssued + 1
+        exercise requestCid MintRequest_Fill with
+          receiptId
+          custodian = b.custodian
+          bailmentHash = b.bailmentHash
+          compliance
+
+-- ---------------------------------------------------------------------------------------
+-- The receipt
+-- ---------------------------------------------------------------------------------------
+
+-- | The CIP-56-style instrument id of receipts of one SKU: ("GWR-" <> sku) at the registry.
+receiptInstrumentId : Party -> Text -> InstrumentId
+receiptInstrumentId registry sku = InstrumentId with admin = registry; id = "GWR-" <> sku
+
+-- | A warehouse receipt for `gpuHours` of `sku` compute on passport `passportId`,
+-- deliverable until `expiry`. Implements the CIP-56-shaped `Holding` interface so wallets
+-- and the registry API can list it like any token holding.
+template WarehouseReceipt
+  with
+    registry : Party
+    owner : Party
+    custodian : Party
+    compliance : Party          -- ^ deviation D-2: whose credentials a transferee needs
+    receiptId : Text
+    passportId : Text
+    sku : Text
+    gpuHours : Numeric 18
+    expiry : Time
+    bailmentHash : Text
+  where
+    signatory registry, owner
+    observer custodian
+    ensure gpuHours > 0.0
+
+    interface instance Holding for WarehouseReceipt where
+      view = HoldingView with
+        owner
+        instrumentId = receiptInstrumentId registry sku
+        amount = viewAmount18 gpuHours
+        lock = None
+        meta = metadataFromList
+          [("receiptId", receiptId), ("expiry", show expiry), ("passportId", passportId)]
+
+    -- | Offer the receipt to `newOwner`. The receipt is put in ESCROW (deviation D-3):
+    -- this consuming choice archives it and the offer carries its data, so it cannot be
+    -- pledged, split or offered twice while the offer is open. `ReceiptOffer_Withdraw`
+    -- gives it back.
+    choice Receipt_OfferTransfer : ContractId ReceiptTransferOffer
+      with
+        newOwner : Party
+      controller owner
+      do
+        create ReceiptTransferOffer with receipt = this; receiptCid = self; newOwner
+
+    -- | Split off `hours` into a new receipt; the remainder keeps the rest. The ids follow
+    -- the title chain: `receiptId/1` (the split-off part) and `receiptId/2` (the rest).
+    -- hours <= 0 -> labs/ZeroAmount; hours >= gpuHours -> labs/InsufficientCollateralBalance.
+    choice Receipt_Split : (ContractId WarehouseReceipt, ContractId WarehouseReceipt)
+      with
+        hours : Numeric 18
+      controller owner
+      do
+        labsRequire (hours > 0.0) "ZeroAmount" invalidArgument [("hours", show hours)]
+        labsRequire (hours < gpuHours) "InsufficientCollateralBalance" failedPrecondition
+          [("requested", show hours), ("available", show gpuHours)]
+        a <- create this with receiptId = splitId receiptId 1; gpuHours = hours
+        b <- create this with receiptId = splitId receiptId 2; gpuHours = gpuHours - hours
+        pure (a, b)
+
+-- | Id of part `n` of a split receipt: `receiptId <> "/" <> show n`.
+splitId : Text -> Int -> Text
+splitId receiptId n = receiptId <> "/" <> show n
+
+-- | A receipt in escrow, offered to `newOwner`. Signed by the registry and the old owner
+-- (inherited from the receipt's signatories through the offering choice).
+template ReceiptTransferOffer
+  with
+    receipt : WarehouseReceipt
+    receiptCid : ContractId WarehouseReceipt   -- ^ the archived original (audit trail)
+    newOwner : Party
+  where
+    signatory receipt.registry, receipt.owner
+    observer newOwner
+
+    -- | Accept: the new owner must be an eligible Labs member NOW (ledger time), under the
+    -- compliance party pinned on the receipt; otherwise labs/NotEligible. The new owner
+    -- normally cannot see the `FreezeList`: compliance/ops hands it over by explicit
+    -- disclosure for this one command.
+    choice ReceiptOffer_Accept : ContractId WarehouseReceipt
+      with
+        credentialCid : ContractId LabsMember
+        freezeCid : ContractId FreezeList
+      controller newOwner
+      do
+        requireEligibleNow receipt.registry receipt.compliance newOwner credentialCid freezeCid
+        create receipt with owner = newOwner
+
+    -- | Withdraw the offer: the receipt is re-created for the old owner (escrow release).
+    choice ReceiptOffer_Withdraw : ContractId WarehouseReceipt
+      controller receipt.owner
+      do create receipt
+
+-- ---------------------------------------------------------------------------------------
+-- Pledge (lien) and release
+-- ---------------------------------------------------------------------------------------
+
+-- | The data of a released (or about to be pledged) lot of receipt hours.
+data PledgedLot = PledgedLot with
+    receiptId : Text
+    passportId : Text
+    sku : Text
+    hours : Numeric 18
+    expiry : Time
+    bailmentHash : Text
+    custodian : Party
+    compliance : Party      -- ^ deviation D-2, carried so re-issued receipts keep it
+  deriving (Eq, Show)
+
+-- | A receipt pledged as collateral to a loan position: a lien that keeps the receipt's
+-- full provenance (passport, expiry, bailment). The owner has NO choice on it: only the
+-- registry (pool code running as ops) can release it, to the owner on withdrawal or to a
+-- liquidator on seizure.
+template PledgedReceipt
+  with
+    registry : Party
+    owner : Party
+    custodian : Party
+    compliance : Party
+    poolId : PoolId
+    positionId : Text
+    receiptId : Text
+    passportId : Text
+    sku : Text
+    gpuHours : Numeric 18
+    expiry : Time
+    bailmentHash : Text
+  where
+    signatory registry, owner
+    observer custodian
+    ensure gpuHours > 0.0
+
+    -- | Release `hours` (0 < hours <= gpuHours) from the lien. A full release returns the
+    -- lot under the same receipt id; a partial one returns `receiptId/1` and re-pledges
+    -- the remainder as `receiptId/2` (the body has both signatories' authority). The
+    -- caller creates the recipient's `WarehouseReceipt` from the lot (`receiptFromLot`) in
+    -- a context that has the recipient's authority (`PoolIntent_Fill`, `StandingBid_Fill`).
+    choice Pledged_Release : (PledgedLot, Optional (ContractId PledgedReceipt))
+      with
+        hours : Numeric 18
+      controller registry
+      do
+        labsRequire (hours > 0.0) "ZeroAmount" invalidArgument [("hours", show hours)]
+        labsRequire (hours <= gpuHours) "InsufficientCollateralBalance" failedPrecondition
+          [("requested", show hours), ("available", show gpuHours)]
+        let base = PledgedLot with
+              receiptId; passportId; sku; hours; expiry; bailmentHash; custodian; compliance
+        if hours == gpuHours
+          then pure (base, None)
+          else do
+            rest <- create this with receiptId = splitId receiptId 2; gpuHours = gpuHours - hours
+            pure ((base with receiptId = splitId receiptId 1), Some rest)
+
+-- | The lot data of a whole receipt.
+lotOf : WarehouseReceipt -> PledgedLot
+lotOf r = PledgedLot with
+  receiptId = r.receiptId
+  passportId = r.passportId
+  sku = r.sku
+  hours = r.gpuHours
+  expiry = r.expiry
+  bailmentHash = r.bailmentHash
+  custodian = r.custodian
+  compliance = r.compliance
+
+-- | The receipt a released lot becomes when it is handed to `newOwner`.
+receiptFromLot : Party -> Party -> PledgedLot -> WarehouseReceipt
+receiptFromLot registry newOwner l = WarehouseReceipt with
+  registry
+  owner = newOwner
+  custodian = l.custodian
+  compliance = l.compliance
+  receiptId = l.receiptId
+  passportId = l.passportId
+  sku = l.sku
+  gpuHours = l.hours
+  expiry = l.expiry
+  bailmentHash = l.bailmentHash
+
+-- | Pledge a receipt into position `positionId` of pool `poolId`: archive it and create
+-- the lien. Needs the authority of the registry (ops) and the owner, which the pool's
+-- intent fill provides. Returns the lien and its lot data.
+-- A receipt of another registry -> labs/CashInputMismatch (not one of ours).
+pledgeReceipt : Party -> PoolId -> Text -> ContractId WarehouseReceipt -> Update (ContractId PledgedReceipt, PledgedLot)
+pledgeReceipt ops poolId positionId receiptCid = do
+  r <- fetch receiptCid
+  unless (r.registry == ops) $
+    labsFailM "CashInputMismatch" failedPrecondition [("reason", "receiptOfAnotherRegistry"), ("receiptId", r.receiptId)]
+  archive receiptCid
+  cid <- create PledgedReceipt with
+    registry = r.registry
+    owner = r.owner
+    custodian = r.custodian
+    compliance = r.compliance
+    poolId
+    positionId
+    receiptId = r.receiptId
+    passportId = r.passportId
+    sku = r.sku
+    gpuHours = r.gpuHours
+    expiry = r.expiry
+    bailmentHash = r.bailmentHash
+  pure (cid, lotOf r)
+
+-- | The per-receipt checks of `OpPostCollateral` (BUILD_SPEC b.9.6), in order:
+--   owner /= requester                  -> labs/CashInputMismatch
+--   sku /= pool sku                     -> labs/WrongSku
+--   expiry <= now                       -> labs/ReceiptExpired   (Solidity wrapper parity)
+--   expiry > maturity                   -> labs/BucketMismatch   (per-expiry pools)
+checkPostable : PoolId -> Time -> Party -> Time -> WarehouseReceipt -> Either Rejection ()
+checkPostable poolId maturity requester now r = do
+  rejectWhen (r.owner /= requester) "CashInputMismatch" [("reason", "notOwner"), ("receiptId", r.receiptId)]
+  rejectWhen (r.sku /= poolId.sku) "WrongSku" [("receiptSku", r.sku), ("poolSku", poolId.sku)]
+  rejectWhen (r.expiry <= now) "ReceiptExpired"
+    [("expiry", show (microsOf r.expiry)), ("now", show (microsOf now))]
+  rejectWhen (r.expiry > maturity) "BucketMismatch"
+    [("expiry", show (microsOf r.expiry)), ("maturity", show (microsOf maturity))]

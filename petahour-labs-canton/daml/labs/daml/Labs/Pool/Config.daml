@@ -1,0 +1,223 @@
+-- | Pool constants and configuration (BUILD_SPEC b.9.1 and b.9.2).
+--
+-- One pool = one GPU SKU and one maturity bucket. Its economics are the Solidity PoC's
+-- deployment parameters (IsolatedLendingMarket + ComputeCreditVault + LabsTreasury):
+--
+--   * 62.5% LLTV, 12% fixed simple-accrual APR, Morpho's liquidation incentive (1.1268);
+--   * 0.5% origination fee on loan growth, 10% curator fee above a high-water mark,
+--     an 8% cumulative senior hurdle, and Petahour's 0.10% data licence.
+--
+-- Canton/Daml concepts modelled here:
+--   * `PoolConfig` is IMMUTABLE. On Ethereum these were `immutable` constructor arguments.
+--     On Canton the pool's hot contract (`PoolLedger`, a later stage) is archived and
+--     re-created on every batch; keeping the parameters in a separate contract that is
+--     only ever *fetched* means they are not re-shipped twice per batch ("hot-state
+--     minimisation"). The contract has no choice: nobody can change a live pool's terms.
+--   * The pure kernel (`Labs.Pool.Logic`) never sees contract ids. It works on
+--     `PoolParams`, the economic subset of `PoolConfigData` converted to atoms, which is
+--     also exactly the Python twin's `PoolParams` (offchain/petahour_canton/config.py).
+--     This keeps the maths testable without a ledger and comparable field by field.
+module Labs.Pool.Config
+  ( -- * b.9.1 constants (atoms)
+    vsAtoms
+  , vaAtoms
+  , offAtoms
+  , wadAtoms
+  , bpsAtoms
+  , yearSeconds
+  , oracleScale
+  , daySeconds
+    -- * b.9.2 configuration
+  , PoolConfigData(..)
+  , PoolConfig(..)
+  , PoolParams(..)
+  , poolParamsOf
+  , validatePoolParams
+  , defaultPoolParams
+  , hardenedPoolParams
+  , morphoIncentiveWad
+  , maxIncentiveWad
+  ) where
+
+import DA.Time (RelTime)
+
+import Labs.Errors
+import Labs.Iface.Transfer (AnyPreapproval, CashRegistry)
+import Labs.Iface.Types (InstrumentId)
+import Labs.Math
+import Labs.Oracle (OracleConfig)
+import Labs.Treasury (validateFeeParams)
+import Labs.Types
+import Labs.Units (wadToAtoms)
+
+-- ---------------------------------------------------------------------------------------
+-- b.9.1 Constants. All are atoms (Numeric 0) except the plain-Int second counts.
+-- ---------------------------------------------------------------------------------------
+
+-- | Market virtual shares (Morpho Blue `VIRTUAL_SHARES = 1e6`). Together with one virtual
+-- asset they make the first depositor unable to inflate the share price.
+vsAtoms : Atom
+vsAtoms = 1000000.0
+
+-- | Market virtual assets (Morpho Blue `VIRTUAL_ASSETS = 1`).
+vaAtoms : Atom
+vaAtoms = 1.0
+
+-- | Vault decimals offset: OpenZeppelin ERC-4626 `_decimalsOffset() = 6`, i.e. 10^6
+-- virtual shares on both the senior vault and the first-loss tranche. Shares therefore
+-- have 12 decimals on a 6-decimal asset (BUILD_SPEC 0.6: `shareAtoms` = 1e-12 share).
+offAtoms : Atom
+offAtoms = 1000000.0
+
+-- | 10^18: the WAD unit of rates, LLTV, the incentive and the hurdle index.
+wadAtoms : Atom
+wadAtoms = 1000000000000000000.0
+
+-- | 10^4 basis points.
+bpsAtoms : Atom
+bpsAtoms = 10000.0
+
+-- | 365 days in seconds (Solidity `YEAR = 365 days`), as an atom for the kernel.
+yearSeconds : Atom
+yearSeconds = 31536000.0
+
+-- | Morpho's oracle scale 10^36: `price36` is loan atoms x 10^36 per collateral atom.
+-- Divisions by it go through `mulDivReduced*` (deviation D-1 of E1.1): 10^36 is above the
+-- wide-path divisor bound, so common powers of ten are cancelled first (exact).
+oracleScale : Atom
+oracleScale = 1000000000000000000000000000000000000.0
+
+-- | One day in seconds (payment-date arithmetic of Hardened H3).
+daySeconds : Int
+daySeconds = 86400
+
+-- ---------------------------------------------------------------------------------------
+-- b.9.2 Configuration
+-- ---------------------------------------------------------------------------------------
+
+-- | The full configuration of one pool, as stored on the ledger (BUILD_SPEC b.9.2).
+data PoolConfigData = PoolConfigData with
+    poolId : PoolId
+    mode : Mode
+    maturity : Time                     -- ^ receipts expiring after this do not fit the bucket
+    cashInstrument : InstrumentId
+    cashRegistryCid : ContractId CashRegistry
+    opsPreapprovalCid : ContractId AnyPreapproval
+    lltvWad : Numeric 18                -- ^ 0.625
+    aprWad : Numeric 18                 -- ^ 0.12
+    incentiveWad : Numeric 18           -- ^ 1.126760563380281690 (Morpho formula, floor at 18 dp)
+    originationFeeBps : Int             -- ^ 50   (cap 500)
+    curatorFeeBps : Int                 -- ^ 1000 (cap 5000)
+    seniorYieldBps : Int                -- ^ 800  (1..10000)
+    licenceBps : Int                    -- ^ 10   (cap 100)
+    curator : Party
+    treasury : Party
+    petahour : Party
+    oracleCfgCid : ContractId OracleConfig
+    escapeGrace : RelTime               -- ^ days 2
+    maxItems : Int                      -- ^ 100
+    maxPerRequester : Int               -- ^ 5
+    flNoticeSeconds : Int               -- ^ Hardened: 604800 (7 d); Parity: 0
+    minFirstLossBps : Optional Int      -- ^ Hardened option (open decision #2); Parity: None
+    paymentDates : [Time]               -- ^ Hardened: voluntary-settle days; Parity: []
+    snapshotReaders : [Party]
+  deriving (Eq, Show)
+
+-- | The immutable pool configuration. Signed by labs-ops alone and never archived: the
+-- pool's terms are fixed at creation (a governance vote, `CreatePool`), exactly like the
+-- Solidity `immutable` constructor arguments. `ensure` re-checks the constructor caps,
+-- so even a hand-built config with an illegal fee cannot exist on the ledger.
+template PoolConfig
+  with
+    ops : Party
+    config : PoolConfigData
+  where
+    signatory ops
+    ensure validatePoolParams (poolParamsOf config) == Right ()
+             && config.maxItems > 0 && config.maxPerRequester > 0
+
+-- | The economic parameters the pure kernel needs, in atoms. Same field names and
+-- defaults as the Python twin's `PoolParams` (camelCase here).
+data PoolParams = PoolParams with
+    sku : Text
+    mode : Mode
+    maturity : Time
+    lltvWad : Atom                      -- ^ 625e15
+    aprWad : Atom                       -- ^ 12e16
+    incentiveWad : Atom                 -- ^ 1126760563380281690
+    originationFeeBps : Int
+    curatorFeeBps : Int
+    seniorYieldBps : Int
+    licenceBps : Int
+    flNoticeSeconds : Int
+    minFirstLossBps : Optional Int
+    paymentDates : [Time]
+  deriving (Eq, Show)
+
+-- | Project a ledger configuration onto the kernel's parameters.
+poolParamsOf : PoolConfigData -> PoolParams
+poolParamsOf c = PoolParams with
+  sku = c.poolId.sku
+  mode = c.mode
+  maturity = c.maturity
+  lltvWad = wadToAtoms c.lltvWad
+  aprWad = wadToAtoms c.aprWad
+  incentiveWad = wadToAtoms c.incentiveWad
+  originationFeeBps = c.originationFeeBps
+  curatorFeeBps = c.curatorFeeBps
+  seniorYieldBps = c.seniorYieldBps
+  licenceBps = c.licenceBps
+  flNoticeSeconds = c.flNoticeSeconds
+  minFirstLossBps = c.minFirstLossBps
+  paymentDates = c.paymentDates
+
+-- | The constructor checks of the three Solidity contracts, in their order:
+-- InvalidFee (origination > 500 or curator > 5000), InvalidYield (0 or > 10000),
+-- InvalidLicence (> 100). Also rejects nonsensical market parameters with InvalidFee
+-- (meta names the field): LLTV must be in (0, 1], the incentive >= 1, APR >= 0.
+validatePoolParams : PoolParams -> Either Rejection ()
+validatePoolParams p = do
+  validateFeeParams p.originationFeeBps p.curatorFeeBps p.seniorYieldBps p.licenceBps
+  rejectWhen (p.lltvWad <= 0.0 || p.lltvWad > wadAtoms) "InvalidFee" [("lltvWad", show p.lltvWad)]
+  rejectWhen (p.incentiveWad < wadAtoms) "InvalidFee" [("incentiveWad", show p.incentiveWad)]
+  rejectWhen (p.aprWad < 0.0) "InvalidFee" [("aprWad", show p.aprWad)]
+  rejectWhen (p.flNoticeSeconds < 0) "InvalidFee" [("flNoticeSeconds", show p.flNoticeSeconds)]
+  case p.minFirstLossBps of
+    Some b -> rejectWhen (b < 0 || b > 10000) "InvalidFee" [("minFirstLossBps", show b)]
+    None -> Right ()
+
+-- | Morpho's cap on the liquidation incentive (1.15).
+maxIncentiveWad : Atom
+maxIncentiveWad = 1150000000000000000.0
+
+-- | Morpho Blue's incentive formula with beta = 0.3:
+-- `min(1.15, WAD^2 / (WAD - 0.3 x (WAD - lltv)))`, rounded down.
+-- At LLTV 0.625 this is 1.126760563380281690 (T-FLY-21).
+morphoIncentiveWad : Atom -> Atom
+morphoIncentiveWad lltv =
+  let cursor = floorDiv (3.0 * (wadAtoms - lltv)) 10.0     -- 0.3 x (1 - LLTV), exact for 0.625
+  in min' maxIncentiveWad (floorDiv (wadAtoms * wadAtoms) (wadAtoms - cursor))
+
+-- | The b.9.2 defaults (= the Solidity deployment), Parity mode, for a pool of `sku`
+-- maturing at `maturity`.
+defaultPoolParams : Text -> Time -> PoolParams
+defaultPoolParams sku maturity = PoolParams with
+  sku
+  mode = Parity
+  maturity
+  lltvWad = 625000000000000000.0
+  aprWad = 120000000000000000.0
+  incentiveWad = morphoIncentiveWad 625000000000000000.0
+  originationFeeBps = 50
+  curatorFeeBps = 1000
+  seniorYieldBps = 800
+  licenceBps = 10
+  flNoticeSeconds = 0
+  minFirstLossBps = None
+  paymentDates = []
+
+-- | The same pool in Hardened mode with the b.9.2 Hardened defaults (7-day first-loss
+-- notice; no minimum first-loss ratio and no payment dates unless set by the caller).
+hardenedPoolParams : Text -> Time -> PoolParams
+hardenedPoolParams sku maturity =
+  (defaultPoolParams sku maturity) with mode = Hardened; flNoticeSeconds = 604800

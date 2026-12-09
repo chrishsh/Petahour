@@ -1,0 +1,38 @@
+%% Petahour Labs on Canton - settle and waterfall sequence (embedded in docs/04_sequences.md).
+%% Source: BUILD_SPEC b.9.4 (views), b.9.5 (settle), b.9.6 (OpSettle, OpCollectCuratorFees, OpPayLicence), b.9.11 (satellites).
+%% Every quantity is a Numeric 0 atom. VS = OFF = 1e6, VA = 1, WAD = 1e18, BPS = 10000, YEAR = 31536000 s.
+sequenceDiagram
+  autonumber
+  actor ANY as anyone (a member) or the batcher
+  participant FAC as IntentFactory
+  participant BAT as labs-batcher
+  participant LED as PoolLedger (market, vault and treasury book)
+  participant LOG as Labs.Pool.Logic (pure views)
+  participant SAT as LicenceLedger, CuratorFeeLedger, PoolSnapshot
+  participant CASH as CashRegistry (USDCx)
+  actor PH as petahour-treasury
+  actor RD as curator, labs-treasury, LPs, auditors
+
+  ANY->>FAC: IntentFactory_Submit(OpSettle), or the batcher appends HkSettle
+  Note right of FAC: Hardened H3: voluntary settles only on paymentDates (labs/SettleNotScheduled).<br/>Settles embedded in deposits and withdrawals always run (parity)
+  BAT->>LED: Batch_Apply, housekeeping items sort last (ClsHousekeeping)
+  LED->>LOG: waterfall(state, t = batchTime)
+  Note over LOG: dtM = t - lastAccrual (market), dtV = t - lastSettled (vault)<br/>interest = mulDivFloor(tBA, aprWad x dtM, WAD x YEAR), a view: settle never accrues the market<br/>pool = idle + mulDivFloor(tSS, tSA + interest + VA, tSS + VS)<br/>capital0 = 0 if flSupply == 0, else firstLossCapital<br/>absorbed = min(badDebtTotal - badDebtBooked, capital0), capital = capital0 - absorbed<br/>mark = max(0, highWater - absorbed)<br/>fee = floorDiv((pool - mark) x curatorFeeBps, BPS) if pool > mark, else 0
+  Note over LOG: beforeExcess = max(0, pool - capital)<br/>hurdle = hurdleIndex + mulDivFloor(hurdleIndex, seniorYieldBps x dtV, BPS x YEAR), WAD if no seniors<br/>cap = mulDivFloor(seniorSupply + OFF, hurdle, WAD x OFF) - 1 + fee<br/>excess = beforeExcess - cap if capital > 0 and beforeExcess > cap, else 0<br/>firstLoss = capital + excess, senior = beforeExcess - excess<br/>feeShares = mulDivFloor(fee, seniorSupply + OFF, max(0, senior - fee) + 1), 0 if no fee
+  LOG-->>LED: Waterfall(pool, absorbed, mark, fee, excess, firstLoss, senior)
+  LED->>LED: settle: badDebtBooked = badDebtTotal, badDebtCovered += absorbed, firstLossCapital = firstLoss, highWater = pool if fee > 0 else mark
+  LED->>LED: hurdleIndex = hurdle (old seniorSupply, old lastSettled), lastSettled = t, seniorSupply += feeShares, curatorFeeShares += feeShares
+  LED->>LED: if firstLoss == 0 then hurdleIndex = max(hurdleIndex, mulDivFloor(senior + 1, WAD x OFF, seniorSupply + OFF))
+  LED->>LED: hard invariant senior + firstLoss == pool, else labs/TrancheSumMismatch
+  LED->>LOG: licenceDue = max(0, mulDivFloor(loanSecondsView, licenceBps, BPS x YEAR) - licencePaid)
+  LED->>SAT: Licence_Replace, Curator_Replace, Snapshot_Replace (only when a settle ran and satellites are passed)
+  SAT-->>PH: LicenceLedger (observer petahour): loanSeconds, licenceAccrued, licencePaid, licenceDue
+  SAT-->>RD: CuratorFeeLedger (curator, treasury) and PoolSnapshot (readers): tranche values, prices, utilisation, bad debt
+  opt distribution, same or a later batch
+    ANY->>FAC: OpCollectCuratorFees(shares), anyone may submit
+    LED->>LED: a = toAssets(shares, Floor), settle, raiseCash a, curatorFeeShares -= shares, seniorSupply -= shares, treasury cash += a
+    ANY->>FAC: OpPayLicence, anyone may submit (ForceSweep escape lane when the batcher is stale)
+    LED->>CASH: CashRegistry_TransferPreapproved(sender labs-ops, receiver petahour, min(due, treasury cash), petahourPreapproval)
+    CASH-->>PH: USDCx holding for petahour-treasury, licencePaid rises
+  end
+  Note over ANY,RD: S6 day-1 pins: interest 6.7979, curator fee 0.6798, seniors +4.3843, first-loss +1.7338, Labs share +0.4335, licence 0.0566

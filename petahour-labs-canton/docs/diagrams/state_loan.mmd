@@ -1,0 +1,37 @@
+%% Petahour Labs on Canton - loan position lifecycle (embedded in docs/05_state_machines.md).
+%% Source: BUILD_SPEC b.9.6 (ops), b.9.8 (LoanPosition), b.12 (LiquidationOpportunity), b.9.12 (H1).
+%% The states are derived from LoanPosition fields, the PoolLedger and the latest Quote. No enum is stored on ledger.
+stateDiagram-v2
+  direction LR
+  state "Expired (Hardened only)" as Expired
+  [*] --> Empty : first PoolIntent_Fill for a new positionId creates the LoanPosition
+  Empty --> Collateralised : OpPostCollateral, receipts become PledgedReceipt liens
+  Collateralised --> Collateralised : more OpPostCollateral or a partial OpWithdrawCollateral
+  Collateralised --> Released : OpWithdrawCollateral of every lot before any borrow
+  Collateralised --> Drawn : OpBorrow, healthy after the draw, fee on growth only
+  Drawn --> Drawn : further OpBorrow, partial OpRepay, lazy accrual
+  Drawn --> Unhealthy : price falls or interest accrues until debtOf exceeds maxBorrow
+  Unhealthy --> Drawn : cure by OpRepay or OpPostCollateral, or a higher print
+  Unhealthy --> Flagged : Monitor_Flag creates a LiquidationOpportunity
+  Flagged --> Drawn : cured before any fill, Opportunity_Expire
+  Flagged --> PartiallyLiquidated : OpLiquidate or StandingBid fill with collateral left
+  PartiallyLiquidated --> Drawn : healthy again
+  PartiallyLiquidated --> Unhealthy : still unhealthy, the monitor flags again
+  Flagged --> Liquidated : the seizure repays the whole debt
+  Flagged --> BadDebtWrittenOff : collateral reaches 0 with debt left, badDebtTotal rises in the same transaction
+  Drawn --> Repaid : OpRepay of the full debt, borrowShares become 0
+  Repaid --> Released : OpWithdrawCollateral of every lot
+  Liquidated --> Released : withdraw any collateral left
+  Released --> Closed : LoanPosition_Close, every field is zero
+  BadDebtWrittenOff --> Closed : LoanPosition_Close
+  Closed --> [*]
+  Drawn --> Expired : a pledged lot passes its expiry, H1 values it at 0
+  Expired --> Unhealthy : the valued collateral no longer covers debtOf
+  note right of Expired
+    Parity mode keeps valuing expired lots (edge 3),
+    so this path exists only when PoolConfig.mode is Hardened.
+  end note
+  note left of Flagged
+    Flagging is verifiable: Monitor_Flag re-checks
+    health on ledger and fails with labs/PositionHealthy.
+  end note

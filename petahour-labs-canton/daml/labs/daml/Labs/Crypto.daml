@@ -1,0 +1,161 @@
+-- | Labs-side cryptography (BUILD_SPEC folder layout, b.2, c.3; ADR-001 section 3.1 item 8).
+--
+-- Two jobs:
+--   1. Re-export the federation primitives of the Petahour core stub (`Petahour.Crypto`):
+--      keysets, `keysetHash`, the 2-of-3 `quorumOk` check, hashing helpers. Labs checks
+--      prints and attestations with exactly the same code the core uses, so both sides
+--      agree byte for byte on what was signed.
+--   2. The cross-ledger EIP-712 vector. The EVM PoC's `TCPIOracle` accepts a print when a
+--      federation quorum signed the EIP-712 digest of
+--        TCPIPublish(bytes32 indexId,uint64 day,int256 answer,uint128 volumeGpuHours,
+--                    bytes32 methodologyHash,bytes32 inputsHash,bool emergency)
+--      under the domain ("Petahour TCPI Oracle", "1", chainId, verifyingContract).
+--      This module rebuilds that digest on the Canton side with `keccak256` and verifies
+--      the same signatures with `secp256k1WithEcdsaOnly` (which takes a ready digest).
+--      So a print signed once can be checked on both ledgers; the fallback is to have the
+--      federation sign twice (SHA-256 text message for Canton, EIP-712 for the EVM).
+--
+-- ABI encoding used for EIP-712 (`abi.encode`): every field is one 32-byte big-endian word;
+-- `bytes32` values are used as is, strings are replaced by their keccak256 (the EVM PoC
+-- turns labels such as "TCPI-B200" into bytes32 with `keccak256(text)`).
+-- Ethereum signatures (r, s, v) are converted to DER (r, s) off ledger; there is no
+-- `ecrecover` in Daml, so the public keys (SPKI DER) come from the keyset instead.
+module Labs.Crypto
+  ( -- * Re-exported from Petahour.Crypto
+    HexText
+  , Keyset(..)
+  , keysetText
+  , keysetHash
+  , validKeyset
+  , quorumOk
+  , quorumOkKeccak
+  , quorumWith
+  , verifySigWith
+  , isDerHex
+  , strictlyAscending
+  , sha256Text
+  , keccak256Text
+  , sha256Hex
+  , keccak256Hex
+  , showFixed
+  , showFixed8
+  , unixEpoch
+  , microsSinceEpoch
+    -- * Labs helpers
+  , keysetMatches
+  , quorumOkDigest
+    -- * ABI words and EIP-712
+  , Eip712Domain(..)
+  , abiUint
+  , abiBool
+  , abiAddress
+  , labelBytes32
+  , eip712DomainTypeString
+  , eip712DomainSeparator
+  , eip712Digest
+  , tcpiPublishTypeString
+  , tcpiPublishStructHash
+  , tcpiEip712Digest
+  , tcpiEip712Domain
+  ) where
+
+import DA.Crypto.Text (BytesHex, packHexBytes, secp256k1WithEcdsaOnly, toHex, isHex)
+import DA.Optional (fromSome)
+import qualified DA.Text as T
+import Petahour.Crypto
+import Petahour.Oracle (TcpiFields(..))
+import Labs.Errors
+import Labs.Math (Atom, atomToInt)
+import Labs.Units (answerToAtoms)
+
+-- | True when a feed's keyset is the one Labs pinned in its oracle configuration.
+-- A key rotation by the federation therefore fails closed until Labs governance updates
+-- the pinned hash (`SetOracleConfig`, T-ORA-12).
+keysetMatches : Text -> Keyset -> Bool
+keysetMatches expectedHash ks = keysetHash ks == expectedHash
+
+-- | Quorum over an already-computed 32-byte digest (EIP-712 or any prehashed message):
+-- same index rules as `quorumOk`, verified with `secp256k1WithEcdsaOnly`.
+quorumOkDigest : BytesHex -> [(Int, HexText)] -> Keyset -> Bool
+quorumOkDigest digest = quorumWith secp256k1WithEcdsaOnly digest
+
+-- | An EIP-712 domain (`EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)`).
+data Eip712Domain = Eip712Domain with
+    name : Text
+    version : Text
+    chainId : Int
+    verifyingContract : Text      -- ^ 20-byte address, hex, with or without "0x"
+  deriving (Eq, Show)
+
+-- | uint256 word of a non-negative Int (big-endian, left-padded to 32 bytes).
+abiUint : Int -> BytesHex
+abiUint n =
+  if n < 0 then labsFail "MathDomain" invalidArgument [("op", "abiUint"), ("n", show n)]
+  else fromSome (packHexBytes (toHex n) 32)
+
+-- | bool word: 0 or 1.
+abiBool : Bool -> BytesHex
+abiBool b = abiUint (if b then 1 else 0)
+
+-- | address word: the 20 address bytes left-padded to 32 bytes, lowercase.
+abiAddress : Text -> BytesHex
+abiAddress a =
+  let h = T.asciiToLower (if T.isPrefixOf "0x" a || T.isPrefixOf "0X" a then T.drop 2 a else a)
+  in if T.length h /= 40 || not (isHex h)
+       then labsFail "MathDomain" invalidArgument [("op", "abiAddress"), ("address", a)]
+       else fromSome (packHexBytes h 32)
+
+-- | bytes32 form of a label, as in the EVM PoC (`tag(text) = keccak256(text)`).
+labelBytes32 : Text -> BytesHex
+labelBytes32 = keccak256Text
+
+-- | The EIP-712 domain type string.
+eip712DomainTypeString : Text
+eip712DomainTypeString = "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+
+-- | domainSeparator = keccak256(abi.encode(typeHash, keccak(name), keccak(version), chainId, verifyingContract)).
+eip712DomainSeparator : Eip712Domain -> BytesHex
+eip712DomainSeparator d = keccak256Hex
+  (  keccak256Text eip712DomainTypeString
+  <> keccak256Text d.name
+  <> keccak256Text d.version
+  <> abiUint d.chainId
+  <> abiAddress d.verifyingContract )
+
+-- | The signed digest: keccak256(0x1901 || domainSeparator || structHash).
+eip712Digest : BytesHex -> BytesHex -> BytesHex
+eip712Digest domainSeparator structHash = keccak256Hex ("1901" <> domainSeparator <> structHash)
+
+-- | Type string of the EVM PoC's `TCPIOracle.PUBLISH_TYPEHASH`.
+tcpiPublishTypeString : Text
+tcpiPublishTypeString =
+  "TCPIPublish(bytes32 indexId,uint64 day,int256 answer,uint128 volumeGpuHours,bytes32 methodologyHash,bytes32 inputsHash,bool emergency)"
+
+-- | structHash of a TCPI print, field for field as `abi.encode` in `TCPIOracle.publish`.
+-- `answer` is encoded as its 1e-8 atoms (Solidity int256 with 8 decimals).
+tcpiPublishStructHash : TcpiFields -> BytesHex
+tcpiPublishStructHash f =
+  let answerAtoms : Atom = answerToAtoms f.answer
+  in keccak256Hex
+       (  keccak256Text tcpiPublishTypeString
+       <> labelBytes32 f.indexId
+       <> abiUint f.day
+       <> abiUint (atomToInt answerAtoms)
+       <> abiUint f.volumeGpuHours
+       <> f.methodologyHash
+       <> f.inputsHash
+       <> abiBool f.emergency )
+
+-- | The domain used by the cross-ledger test vector: the EVM PoC oracle's name and version
+-- on the local chain id 31337, with the vector's verifying contract address. An EVM mirror
+-- passes its own deployed address instead.
+tcpiEip712Domain : Text -> Eip712Domain
+tcpiEip712Domain verifyingContract = Eip712Domain with
+  name = "Petahour TCPI Oracle"
+  version = "1"
+  chainId = 31337
+  verifyingContract
+
+-- | The EIP-712 digest an EVM federation signs for this print.
+tcpiEip712Digest : Eip712Domain -> TcpiFields -> BytesHex
+tcpiEip712Digest d f = eip712Digest (eip712DomainSeparator d) (tcpiPublishStructHash f)

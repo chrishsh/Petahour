@@ -1,0 +1,33 @@
+%% Petahour Labs on Canton - PoolIntent lifecycle (embedded in docs/05_state_machines.md).
+%% Source: BUILD_SPEC b.9.9 (IntentFactory_Submit, PoolIntent choices), b.9.10 (batch algorithm), ADR SC-03 (escape lanes).
+stateDiagram-v2
+  direction LR
+  [*] --> Submitted : IntentFactory_Submit passes the factory checks
+  state Submitted {
+    direction TB
+    [*] --> Queued
+    Queued --> InBatch : the batcher picks it in key order (opClass, requestedAt, intentId)
+    InBatch --> Queued : a Strict batch aborted on another item, the batcher bisects
+  }
+  Submitted --> Filled : PoolIntent_Fill, the pure step returned Right
+  Submitted --> Rejected : PoolIntent_Reject in a Lenient batch, labs error from the step or IntentQuotaExceeded
+  Submitted --> Expired : deadline before batchTime, PoolIntent_Reject with labs/IntentExpired
+  Submitted --> Cancelled : PoolIntent_Cancel by the requester, at any time
+  Submitted --> Escaped : PoolIntent_Escape after lastBatchAt + escapeGrace, risk-reducing ops only
+  Filled --> [*]
+  Rejected --> [*]
+  Expired --> [*]
+  Cancelled --> [*]
+  Escaped --> [*]
+  note right of Filled
+    Allocation executed in full, refund by preapproval,
+    holdings or receipts created for the requester.
+  end note
+  note right of Rejected
+    Allocation_Cancel returns the locked cash.
+    The rejection carries the on-ledger error id.
+  end note
+  note right of Escaped
+    PoolLedger_Escape runs exactly one Strict item and
+    fills it, so the intent is archived by PoolIntent_Fill.
+  end note

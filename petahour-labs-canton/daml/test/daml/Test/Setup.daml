@@ -1,0 +1,1454 @@
+-- | The Daml Script test harness (BUILD_SPEC c.0), foundations part.
+--
+-- Daml Script concepts used throughout the test package:
+--   * A *script* is a client program that talks to a ledger: it allocates parties, submits
+--     commands as some parties (`submit`, `trySubmit`), and queries the active contract set
+--     as some parties (`query`, `queryFilter`). `dpm test` runs every top-level `Script`
+--     value of this package against an in-memory "IDE ledger".
+--   * Time is *static*: it only moves when the script says so (`setTime`, `passTime`), so
+--     every test is reproducible to the microsecond. All scripts start at `start`
+--     (2027-01-04T00:00:00Z, the c.3 golden asOf) and move forward with `advance`.
+--   * Failures come back as values: `trySubmit` returns `Left (FailureStatusError fs)` when
+--     a choice called `failWithStatus`, so a test can assert the exact `labs/*` error id
+--     and its metadata (`expectLabsError`, `expectLabsErrorMeta`). Pure kernel code is
+--     checked the same way through `tryFailureStatus` (`expectPureLabsError`).
+--
+-- Layers:
+--   * `setupBase` (E1.1, foundations): parties, the MockUsdcx registry with its faucet and
+--     preapprovals, the Petahour core stub (TCPI feed with the day-1 print, passport P-1
+--     with its attestation), and the assertion helpers.
+--   * `setupLabs` (E1.2, the "Labs layer" section at the end of this module): governance
+--     (`OpsRules`), compliance (`ComplianceDelegation`, `FreezeList`, credentials for every
+--     screened party), the oracle adapter config, the passport index with P-1 registered,
+--     the Parity issuer delegation, and the receipt helpers `mintReceipt` /
+--     `transferReceipt`. It returns the same `World`: Labs contracts change on every use
+--     (archive-and-replace), so helpers look the current one up with a query.
+--   * Pool layer (E1.4a, the "Pool layer" section at the end): `setupWorld` (= setupLabs +
+--     `CreatePool` through a vote), `defaultParams`, `single`, `batch`, `poolView`,
+--     `checkReserve`, the intent and batch helpers and the ledger fixture F-LEND
+--     (`fLendOn`). F-BOOK and F-S6 on the ledger come with the later pool stages.
+--
+-- DEMO ONLY: the federation signer keys come from the public seeds of BUILD_SPEC c.3
+-- (via `Test.Vectors`); they protect nothing.
+module Test.Setup where
+
+import Daml.Script
+import DA.Action (when)
+import DA.Crypto.Text (toHex)
+import DA.Date (Month(..), date)
+import DA.Fail (FailureStatus(..))
+import DA.Foldable (forA_)
+import DA.List ((!!), last, sortOn)
+import qualified DA.Text as T
+import qualified DA.TextMap as TextMap
+import DA.Time (RelTime, addRelTime, days, seconds, time)
+
+import Labs.Iface.Types
+import Labs.Iface.Holding (Holding)
+import Labs.Iface.Transfer
+import MockCash.Usdcx
+import Petahour.Crypto
+import Petahour.Oracle
+import Petahour.Passport
+import Labs.Errors (labsId, categoryOf, isKnownErrorId)
+import Test.Vectors
+-- Labs layer (E1.2): governance, KYC membership, oracle adapter config, receipts
+import qualified DA.Set as Set
+import Labs.Types
+import Labs.Governance
+import Labs.Membership
+import Labs.Oracle
+import Labs.Receipts
+import Labs.Reserve
+-- Pool layer (E1.4a): pools, intents, batches
+import Labs.Iface.Allocation (Allocation, AllocationSpecification(..), SettlementInfo(..), TransferLeg(..))
+import Labs.Pool.Batch (intentItem, sortItems)
+import Labs.Pool.Config (PoolConfig(..), PoolConfigData(..), PoolParams(..), defaultPoolParams)
+import Labs.Pool.Holding (TrancheHolding(..))
+import Labs.Pool.Intent (FillOutcome(..), IntentFactory(..), IntentFactory_Submit(..), IntentOp(..), PoolIntent(..), inboundAmount, opName, opPositionRef)
+import Labs.Pool.Ledger (BatchArgs(..), BatchItem(..), BatchResult(..), ItemOutcome(..), OrderKey, PoolLedger(..), PoolLedger_Escape(..), TreasuryLedger(..), intentOrderKey)
+import DA.Optional (catOptionals)
+import Labs.Pool.Position (LoanPosition(..))
+import Labs.Pool.Snapshot (CuratorFeeLedger(..), LicenceLedger(..), PoolSnapshot(..), SatelliteCids(..))
+import Labs.Pool.State (MarketState(..), TreasuryState(..), VaultState(..))
+import Labs.Units (atomsToUsd, atomsToWad)
+
+-- ---------------------------------------------------------------------------------------
+-- Clock
+-- ---------------------------------------------------------------------------------------
+
+-- | The harness clock origin: 2027-01-04T00:00:00Z (micros 1799020800000000, c.3).
+start : Time
+start = time (date 2027 Jan 4) 0 0 0
+
+-- | Move static time forward by `n` whole seconds.
+advance : Int -> Script ()
+advance n = passTime (seconds n)
+
+-- | `start + n` seconds.
+atOffset : Int -> Time
+atOffset n = addRelTime start (seconds n)
+
+-- | `t + n` seconds (n may be negative).
+plusSeconds : Time -> Int -> Time
+plusSeconds t n = addRelTime t (seconds n)
+
+-- ---------------------------------------------------------------------------------------
+-- World
+-- ---------------------------------------------------------------------------------------
+
+-- | Every party of the c.0 world, plus the contracts created by `setupBase`.
+-- Contract ids that change on every use (the TCPI feed, the attestation allocator) are NOT
+-- stored: Daml contracts are immutable, a consuming choice archives them and creates a
+-- successor, so helpers look the current one up with a query (`currentFeed`, ...).
+data World = World with
+    -- Labs (labs-* parties)
+    ops : Party               -- ^ labs-ops: signatory of the pools; never submits alone (DSO pattern)
+    mLabs : Party             -- ^ governance member (Labs)
+    mTrustee : Party          -- ^ governance member (trustee)
+    mAdmin : Party            -- ^ governance member (admin)
+    batcher : Party           -- ^ submits batches through its delegation
+    issuer : Party            -- ^ warehouse-receipt issuer
+    curator : Party           -- ^ moves pool money to and from the market
+    kycOfficer : Party
+    compliance : Party
+    treasury : Party          -- ^ Labs treasury (fees, co-investment)
+    desk : Party              -- ^ Labs liquidity desk
+    monitor : Party
+    -- Petahour core (the sister entity)
+    petahour : Party          -- ^ receives the licence fee
+    petahourOracle : Party    -- ^ publishes the TCPI feed
+    petahourRegistry : Party  -- ^ compute passports and attestations
+    -- infrastructure
+    usdcxAdmin : Party        -- ^ the (mock) USDCx registry
+    custodian : Party
+    kycProvider : Party
+    host1 : Party             -- ^ GPU host of passport P-1
+    -- users (screened members)
+    senior1 : Party
+    senior2 : Party
+    junior1 : Party
+    borrower1 : Party
+    borrower2 : Party
+    liquidator1 : Party
+    anyone : Party
+    -- negatives
+    outsider : Party          -- ^ never screened
+    retail : Party            -- ^ screened, retail
+    sanctioned : Party        -- ^ country CN, Deny
+    twSupplier : Party        -- ^ TW, flagged for legal review
+    -- contracts and constants
+    keyset : Keyset                                       -- ^ the TCPI / attestation federation keyset
+    usdcxRulesCid : ContractId UsdcxRules
+    usdcx : InstrumentId                                  -- ^ InstrumentId usdcxAdmin "USDCx"
+    preapprovals : [(Party, ContractId UsdcxPreapproval)] -- ^ one per receiver, providers [ops]
+    passportCid : ContractId ComputePassport              -- ^ P-1 as created (see `currentPassport`)
+    attestationCid : ContractId PodAttestation            -- ^ the setup attestation of P-1
+  deriving (Eq, Show)
+
+-- | TCPI index of the harness feed.
+tcpiIndexId : Text
+tcpiIndexId = "TCPI-B200"
+
+-- | Universe id signed into every message.
+harnessUniverseId : Text
+harnessUniverseId = "petahour-poc"
+
+-- | Feed deviation limit (TCPIOracle `maxDeviationBps`).
+harnessMaxDeviationBps : Int
+harnessMaxDeviationBps = 2500
+
+-- | Passport id of the harness host.
+passportP1 : Text
+passportP1 = "P-1"
+
+-- | Faucet amounts of c.0 step 3.
+faucet : World -> [(Party, Decimal)]
+faucet w =
+  [ (w.senior1, 50000.0), (w.senior2, 50000.0), (w.junior1, 10000.0), (w.borrower1, 5000.0)
+  , (w.borrower2, 5000.0), (w.liquidator1, 50000.0), (w.desk, 50000.0), (w.anyone, 1000.0) ]
+
+-- | Labs-side parties that read the Petahour core contracts (observers only, never
+-- signatories: T-FEE-29).
+labsReaders : World -> [Party]
+labsReaders w = [w.ops, w.batcher, w.issuer, w.curator, w.treasury, w.desk, w.monitor, w.compliance]
+
+-- | Parties that receive USDCx through a preapproval (c.0 step 4: "one per receiver,
+-- including ops"). The negatives get one too, so later tests can fund them explicitly.
+cashReceivers : World -> [Party]
+cashReceivers w =
+  [ w.ops, w.treasury, w.desk, w.curator, w.petahour
+  , w.senior1, w.senior2, w.junior1, w.borrower1, w.borrower2, w.liquidator1, w.anyone
+  , w.outsider, w.retail, w.sanctioned, w.twSupplier ]
+
+-- | The users of c.0 (screened members) in a fixed order.
+users : World -> [Party]
+users w = [w.senior1, w.senior2, w.junior1, w.borrower1, w.borrower2, w.liquidator1, w.anyone]
+
+-- | Allocate one party. `suffix` makes hints unique when a script runs against a shared,
+-- long-lived ledger (the local sandbox keeps parties from earlier runs); on the IDE ledger
+-- the suffix is empty.
+allocateNamed : Text -> Text -> Script Party
+allocateNamed suffix name = allocateParty (name <> suffix)
+
+-- | c.0 steps 1, 3, 4, 7 and 8:
+--   1. allocate every party;
+--   3. create `UsdcxRules` and mint the faucet;
+--   4. one `UsdcxPreapproval` per receiver with providers = [ops];
+--   7. passport P-1 (host1, B200, 8 GPUs), its `AttestationState` and one attestation
+--      (issuedAt = start, validUntil = start + 30 d, keys 0 and 2);
+--   8. the `TcpiFeed` and the day-1 print (3.68000000, asOf = start, keys 0 and 2).
+-- The static clock is set to `start` first.
+setupBase : Text -> Script World
+setupBase suffix = do
+  setTime start
+  let al = allocateNamed suffix
+  -- 1. parties
+  ops <- al "labs-ops"; mLabs <- al "labs-m-labs"; mTrustee <- al "labs-m-trustee"; mAdmin <- al "labs-m-admin"
+  batcher <- al "labs-batcher"; issuer <- al "labs-issuer"; curator <- al "labs-curator"
+  kycOfficer <- al "labs-kyc-officer"; compliance <- al "labs-compliance"; treasury <- al "labs-treasury"
+  desk <- al "labs-desk"; monitor <- al "labs-monitor"
+  petahour <- al "petahour"; petahourOracle <- al "petahour-oracle"; petahourRegistry <- al "petahour-registry"
+  usdcxAdmin <- al "usdcx-admin"; custodian <- al "custodian"; kycProvider <- al "kyc-provider"; host1 <- al "host1"
+  senior1 <- al "senior1"; senior2 <- al "senior2"; junior1 <- al "junior1"
+  borrower1 <- al "borrower1"; borrower2 <- al "borrower2"; liquidator1 <- al "liquidator1"; anyone <- al "anyone"
+  outsider <- al "outsider"; retail <- al "retail"; sanctioned <- al "sanctioned"; twSupplier <- al "tw-supplier"
+  -- Daml records are strict (every field is evaluated when the record is built), so the
+  -- `World` value can only be built once every contract id exists. Until then the reader
+  -- lists are spelled out here; the check at the end proves they equal `labsReaders` and
+  -- `cashReceivers`.
+  let usdcx = usdcxInstrumentId usdcxAdmin
+      labsR = [ops, batcher, issuer, curator, treasury, desk, monitor, compliance]
+      receivers =
+        [ ops, treasury, desk, curator, petahour
+        , senior1, senior2, junior1, borrower1, borrower2, liquidator1, anyone
+        , outsider, retail, sanctioned, twSupplier ]
+  -- 3. the registry rules (readers: Labs parties and every receiver)
+  rulesCid <- submit usdcxAdmin do
+    createCmd UsdcxRules with
+      admin = usdcxAdmin
+      instrumentId = usdcx
+      readers = dedup (labsR <> receivers)
+  -- 4. preapprovals (the receiver's standing consent; ops may use them)
+  preapprovals <- forA receivers $ \p -> do
+    cid <- submit p do
+      exerciseCmd rulesCid UsdcxRules_RequestPreapproval with receiver = p; providers = [ops]
+    pure (p, cid)
+  -- 7. passport, attestation allocator, one attestation
+  passportCid <- submit petahourRegistry do
+    createCmd ComputePassport with
+      registry = petahourRegistry
+      readers = labsR
+      passportId = passportP1
+      host = host1
+      sku = "B200"
+      gpuCount = 8
+      suspended = False
+      teeKeyHex = keccak256Text "demo-tee-key|P-1"
+  attStateCid <- submit petahourRegistry do
+    createCmd AttestationState with
+      registry = petahourRegistry
+      readers = labsR
+      passportId = passportP1
+      lastIssuedAt = None
+      keyset = vectorKeyset
+      universeId = harnessUniverseId
+  let attFields = defaultAttestationFields passportP1 start (addRelTime start (days 30))
+  attSigs <- signText [0, 2] (attestationMessageOf attFields vectorKeyset)
+  (_, attestationCid) <- submit petahourRegistry do
+    exerciseCmd attStateCid (recordCmdOf attFields attSigs)
+  -- 8. the TCPI feed (the day-1 print follows once `World` exists)
+  _ <- submit petahourOracle do
+    createCmd TcpiFeed with
+      publisher = petahourOracle
+      readers = labsR
+      indexId = tcpiIndexId
+      universeId = harnessUniverseId
+      keyset = vectorKeyset
+      maxDeviationBps = harnessMaxDeviationBps
+      latest = None
+  let w = World with
+        ops; mLabs; mTrustee; mAdmin; batcher; issuer; curator; kycOfficer; compliance; treasury; desk; monitor
+        petahour; petahourOracle; petahourRegistry; usdcxAdmin; custodian; kycProvider; host1
+        senior1; senior2; junior1; borrower1; borrower2; liquidator1; anyone
+        outsider; retail; sanctioned; twSupplier
+        keyset = vectorKeyset
+        usdcxRulesCid = rulesCid
+        usdcx
+        preapprovals
+        passportCid
+        attestationCid
+  assertTrue "setupBase reader lists" (labsReaders w == labsR && cashReceivers w == receivers)
+  -- 3 (cont.). faucet
+  forA_ (faucet w) $ \(p, amt) -> mintTo w p amt
+  -- 8 (cont.). day 1: 3.68000000, asOf = start, keys 0 and 2
+  _ <- publishPrint w (defaultPrint 1 start 3.68)
+  pure w
+
+-- | Remove duplicates, keeping the first occurrence.
+dedup : Eq a => [a] -> [a]
+dedup = foldl (\acc x -> if x `elem` acc then acc else acc <> [x]) []
+
+-- ---------------------------------------------------------------------------------------
+-- Cash helpers (MockUsdcx)
+-- ---------------------------------------------------------------------------------------
+
+-- | The receiver's preapproval.
+preapprovalOf : World -> Party -> ContractId UsdcxPreapproval
+preapprovalOf w p = case lookup p w.preapprovals of
+  Some cid -> cid
+  None -> error ("no preapproval for " <> partyToText p)
+
+-- | Faucet: the registry admin mints `amount` to `owner` (through the owner's preapproval).
+mintTo : World -> Party -> Decimal -> Script (ContractId UsdcxHolding)
+mintTo w owner amount = submit w.usdcxAdmin do
+  exerciseCmd w.usdcxRulesCid UsdcxRules_Mint with
+    owner
+    amount
+    preapprovalCid = preapprovalOf w owner
+
+-- | All USDCx holdings of `p` (as seen by `p`).
+holdingsOf : World -> Party -> Script [(ContractId UsdcxHolding, UsdcxHolding)]
+holdingsOf w p = queryFilter @UsdcxHolding p (\h -> h.owner == p && h.admin == w.usdcxAdmin)
+
+-- | Unlocked holdings of `p`.
+unlockedOf : World -> Party -> Script [(ContractId UsdcxHolding, UsdcxHolding)]
+unlockedOf w p = filter (\(_, h) -> h.lock == None) <$> holdingsOf w p
+
+-- | Sum of `p`'s unlocked USDCx.
+cashOf : World -> Party -> Script Decimal
+cashOf w p = sum . map (\(_, h) -> h.amount) <$> unlockedOf w p
+
+-- | Sum of `p`'s locked USDCx.
+lockedCashOf : World -> Party -> Script Decimal
+lockedCashOf w p = sum . map (\(_, h) -> h.amount) . filter (\(_, h) -> h.lock /= None) <$> holdingsOf w p
+
+-- | The registry rules as the CIP-56-shaped `CashRegistry` interface (what Labs uses).
+cashRegistry : World -> ContractId CashRegistry
+cashRegistry w = toInterfaceContractId @CashRegistry w.usdcxRulesCid
+
+-- | A preapproved transfer as the sender, through the `CashRegistry` interface.
+transferCmd : World -> Party -> Party -> Decimal -> [ContractId UsdcxHolding] -> Commands CashTransferResult
+transferCmd w sender receiver amount inputs =
+  exerciseCmd (cashRegistry w) CashRegistry_TransferPreapproved with
+    sender
+    receiver
+    amount
+    inputs = map (toInterfaceContractId @Holding) inputs
+    preapprovalCid = toInterfaceContractId @AnyPreapproval (preapprovalOf w receiver)
+    reference = "test"
+
+-- | A preapproved transfer submitted as `sender`, with the receiver's preapproval attached
+-- by EXPLICIT DISCLOSURE. The preapproval's observers are its `providers` (ops), so any
+-- other sender cannot see it; Canton lets the receiver (or the registry API) hand out the
+-- contract's created-event blob, which the sender attaches to this one submission.
+transferDisclosed : World -> Party -> Party -> Decimal -> [ContractId UsdcxHolding] -> Script CashTransferResult
+transferDisclosed w sender receiver amount inputs = do
+  od <- queryDisclosure receiver (preapprovalOf w receiver)
+  d <- case od of
+    Some d -> pure d
+    None -> abort ("no disclosure for the preapproval of " <> shortName receiver)
+  submit (actAs sender <> disclose d) (transferCmd w sender receiver amount inputs)
+
+-- ---------------------------------------------------------------------------------------
+-- Federation signing (DEMO ONLY keys from Test.Vectors)
+-- ---------------------------------------------------------------------------------------
+
+-- | Sign the UTF-8 bytes of `msg` with demo signer `keyIndex` (0..2 federation, 3 outsider),
+-- as Daml Script's `secp256k1sign` does it: ECDSA over SHA-256, DER output.
+signTextAs : Int -> Text -> Script Text
+signTextAs keyIndex msg = secp256k1sign (demoSignerPkcs8 !! keyIndex) (toHex msg)
+
+-- | Signatures `(i, sig_i)` of the federation signers `idxs` over `msg`.
+signText : [Int] -> Text -> Script [(Int, Text)]
+signText idxs msg = forA idxs \i -> do
+  s <- signTextAs i msg
+  pure (i, s)
+
+-- ---------------------------------------------------------------------------------------
+-- TCPI feed helpers (Petahour core stub)
+-- ---------------------------------------------------------------------------------------
+
+-- | Arguments of one print. `signers` are the key indexes that sign it.
+data PrintArgs = PrintArgs with
+    day : Int
+    asOf : Time
+    answer : Numeric 8
+    volumeGpuHours : Int
+    methodologyHash : Text
+    inputsHash : Text
+    emergency : Bool
+    signers : [Int]
+  deriving (Eq, Show)
+
+-- | A print with the c.3 golden methodology and inputs hashes, volume 936, keys 0 and 2.
+defaultPrint : Int -> Time -> Numeric 8 -> PrintArgs
+defaultPrint day asOf answer = PrintArgs with
+  day; asOf; answer
+  volumeGpuHours = 936
+  methodologyHash = goldenMethodologyHash
+  inputsHash = goldenInputsHash
+  emergency = False
+  signers = [0, 2]
+
+-- | The signed fields of a print.
+printFields : PrintArgs -> TcpiFields
+printFields a = TcpiFields with
+  universeId = harnessUniverseId
+  indexId = tcpiIndexId
+  day = a.day
+  asOf = a.asOf
+  answer = a.answer
+  volumeGpuHours = a.volumeGpuHours
+  methodologyHash = a.methodologyHash
+  inputsHash = a.inputsHash
+  emergency = a.emergency
+
+-- | The canonical message of a print under the world's keyset.
+printMessage : World -> PrintArgs -> Text
+printMessage w a = tcpiMessageOf (printFields a) w.keyset
+
+-- | Sign a print with its `signers`.
+signPrint : World -> PrintArgs -> Script [(Int, Text)]
+signPrint w a = signText a.signers (printMessage w a)
+
+-- | The active feed of the harness index (exactly one).
+currentFeed : World -> Script (ContractId TcpiFeed, TcpiFeed)
+currentFeed w = do
+  fs <- queryFilter @TcpiFeed w.petahourOracle (\f -> f.indexId == tcpiIndexId)
+  case fs of
+    [f] -> pure f
+    _ -> abort ("expected exactly one TcpiFeed, found " <> show (length fs))
+
+-- | The publish command for given (possibly forged) signatures.
+publishCmd : ContractId TcpiFeed -> PrintArgs -> [(Int, Text)] -> Commands (ContractId TcpiFeed, ContractId TcpiRound)
+publishCmd feedCid a sigs = exerciseCmd feedCid TcpiFeed_Publish with
+  day = a.day
+  asOf = a.asOf
+  answer = a.answer
+  volumeGpuHours = a.volumeGpuHours
+  methodologyHash = a.methodologyHash
+  inputsHash = a.inputsHash
+  emergency = a.emergency
+  sigs
+
+-- | Submit a print with explicit signatures; returns the ledger's verdict.
+tryPublishSigned : World -> PrintArgs -> [(Int, Text)] -> Script (Either SubmitError (ContractId TcpiFeed, ContractId TcpiRound))
+tryPublishSigned w a sigs = do
+  (feedCid, _) <- currentFeed w
+  trySubmit w.petahourOracle (publishCmd feedCid a sigs)
+
+-- | Sign with `a.signers` and submit; returns the ledger's verdict.
+tryPublish : World -> PrintArgs -> Script (Either SubmitError (ContractId TcpiFeed, ContractId TcpiRound))
+tryPublish w a = do
+  sigs <- signPrint w a
+  tryPublishSigned w a sigs
+
+-- | Sign and submit; the print must succeed. Returns the new round.
+publishPrint : World -> PrintArgs -> Script (ContractId TcpiRound)
+publishPrint w a = do
+  r <- tryPublish w a
+  case r of
+    Right (_, roundCid) -> pure roundCid
+    Left e -> abort ("publish failed: " <> show e)
+
+-- | c.0 helper `publish w answer emergency`: the next day's print, asOf = now (static
+-- time), signed by keys 0 and 2.
+publish : World -> Numeric 8 -> Bool -> Script (ContractId TcpiRound)
+publish w answer emergency = do
+  (_, feed) <- currentFeed w
+  now <- getTime
+  let nextDay = case feed.latest of
+        Some l -> l.day + 1
+        None -> 1
+  publishPrint w ((defaultPrint nextDay now answer) with emergency)
+
+-- ---------------------------------------------------------------------------------------
+-- Attestation helpers (Petahour core stub)
+-- ---------------------------------------------------------------------------------------
+
+-- | Demo attestation fields of a passport for [issuedAt, validUntil].
+defaultAttestationFields : Text -> Time -> Time -> AttestationFields
+defaultAttestationFields passportId issuedAt validUntil = AttestationFields with
+  universeId = harnessUniverseId
+  passportId
+  measurementHash = keccak256Text "PETAHOUR-MEASUREMENT|B200|mock-pod-image-v1"
+  eatHash = sha256Text ("mock-nras-eat|" <> passportId <> "|" <> show (microsSinceEpoch issuedAt))
+  nonce = keccak256Text ("demo-nonce|" <> passportId <> "|" <> show (microsSinceEpoch issuedAt))
+  issuedAt
+  validUntil
+
+-- | The `Attestation_Record` choice argument for given fields and signatures.
+recordCmdOf : AttestationFields -> [(Int, Text)] -> Attestation_Record
+recordCmdOf f sigs = Attestation_Record with
+  measurementHash = f.measurementHash
+  eatHash = f.eatHash
+  nonce = f.nonce
+  issuedAt = f.issuedAt
+  validUntil = f.validUntil
+  sigs
+
+-- | The active attestation allocator of a passport (exactly one).
+currentAttestationState : World -> Text -> Script (ContractId AttestationState, AttestationState)
+currentAttestationState w passportId = do
+  xs <- queryFilter @AttestationState w.petahourRegistry (\s -> s.passportId == passportId)
+  case xs of
+    [x] -> pure x
+    _ -> abort ("expected exactly one AttestationState for " <> passportId <> ", found " <> show (length xs))
+
+-- | Sign `f` with `idxs` and record it; returns the ledger's verdict.
+tryRecordAttestation : World -> AttestationFields -> [Int] -> Script (Either SubmitError (ContractId AttestationState, ContractId PodAttestation))
+tryRecordAttestation w f idxs = do
+  sigs <- signText idxs (attestationMessageOf f w.keyset)
+  (stateCid, _) <- currentAttestationState w f.passportId
+  trySubmit w.petahourRegistry (exerciseCmd stateCid (recordCmdOf f sigs))
+
+-- | The active passport with the given id (it is re-created when suspended).
+currentPassport : World -> Text -> Script (ContractId ComputePassport, ComputePassport)
+currentPassport w passportId = do
+  xs <- queryFilter @ComputePassport w.petahourRegistry (\p -> p.passportId == passportId)
+  case xs of
+    [x] -> pure x
+    _ -> abort ("expected exactly one ComputePassport " <> passportId <> ", found " <> show (length xs))
+
+-- ---------------------------------------------------------------------------------------
+-- Assertions
+-- ---------------------------------------------------------------------------------------
+
+-- | Expect the submission result to be the failure `labs/<errorId>`; returns the
+-- `FailureStatus` (for meta assertions). Usage:
+--   `fs <- expectLabsError "QuorumNotMet" (trySubmit p cmds)`.
+expectLabsError : Text -> Script (Either SubmitError a) -> Script FailureStatus
+expectLabsError errorId act = do
+  r <- act
+  case r of
+    Left (FailureStatusError fs)
+      | fs.errorId == labsId errorId -> do
+          -- Every package (core stub, mockcash, Labs) must raise an id with the category of
+          -- the shared table in `Labs.Errors` (BUILD_SPEC b.4): the client retry map relies on it.
+          when (isKnownErrorId errorId && fs.category /= categoryOf errorId) $
+            abort (fs.errorId <> ": category " <> show fs.category <> " differs from the Labs.Errors table")
+          pure fs
+      | otherwise -> abort ("expected " <> labsId errorId <> ", got " <> fs.errorId <> " " <> show (TextMap.toList fs.meta))
+    Left e -> abort ("expected " <> labsId errorId <> ", got another error: " <> show e)
+    Right _ -> abort ("expected " <> labsId errorId <> ", but the command succeeded")
+
+-- | `expectLabsError` plus: every expected (key, value) pair is in the failure's meta.
+expectLabsErrorMeta : Text -> [(Text, Text)] -> Script (Either SubmitError a) -> Script ()
+expectLabsErrorMeta errorId expectedMeta act = do
+  fs <- expectLabsError errorId act
+  assertMeta fs expectedMeta
+
+-- | Every expected (key, value) pair is in the failure's meta.
+assertMeta : FailureStatus -> [(Text, Text)] -> Script ()
+assertMeta fs expectedMeta =
+  forA_ expectedMeta \(k, v) ->
+    case TextMap.lookup k fs.meta of
+      Some got | got == v -> pure ()
+      got -> abort (fs.errorId <> ": meta " <> k <> " expected " <> v <> ", got " <> show got)
+
+-- | Evaluate a pure expression inside `tryFailureStatus` and expect `labs/<errorId>`.
+-- The thunk defers evaluation until the handler is installed (Daml is strict).
+expectPureLabsError : Text -> (() -> a) -> Script FailureStatus
+expectPureLabsError errorId thunk = do
+  r <- tryPure thunk
+  case r of
+    Left fs
+      | fs.errorId == labsId errorId -> pure fs
+      | otherwise -> abort ("expected " <> labsId errorId <> ", got " <> fs.errorId)
+    Right _ -> abort ("expected " <> labsId errorId <> ", but the expression evaluated")
+
+-- | Evaluate a pure expression inside `tryFailureStatus`.
+tryPure : (() -> a) -> Script (Either FailureStatus a)
+tryPure thunk = tryFailureStatus (do pure (); pure (thunk ()))
+
+-- | Expect a submission to succeed; abort with the error otherwise.
+expectOk : Text -> Script (Either SubmitError a) -> Script a
+expectOk label act = do
+  r <- act
+  case r of
+    Right x -> pure x
+    Left e -> abort (label <> ": expected success, got " <> show e)
+
+-- | Expect a submission to fail with a template precondition (`ensure`) violation.
+-- Observed on the SDK 3.7.5 IDE ledger: a failing `ensure` surfaces as
+-- `FailureStatusError` with errorId
+-- "UNHANDLED_EXCEPTION/DA.Exception.PreconditionFailed:PreconditionFailed"
+-- rather than as `TemplatePreconditionViolated`; both shapes are accepted.
+expectPreconditionFailure : Text -> Script (Either SubmitError a) -> Script ()
+expectPreconditionFailure label act = do
+  r <- act
+  case r of
+    Left TemplatePreconditionViolated -> pure ()
+    Left (FailureStatusError fs)
+      | "PreconditionFailed" `T.isInfixOf` fs.errorId -> pure ()
+    Left e -> abort (label <> ": expected a precondition violation, got " <> show e)
+    Right _ -> abort (label <> ": expected a precondition violation, but the command succeeded")
+
+-- | Expect an authorization failure (missing signatory / controller authority).
+expectAuthorizationFailure : Text -> Script (Either SubmitError a) -> Script ()
+expectAuthorizationFailure label act = do
+  r <- act
+  case r of
+    Left (AuthorizationError _) -> pure ()
+    Left e -> abort (label <> ": expected an authorization error, got " <> show e)
+    Right _ -> abort (label <> ": expected an authorization error, but the command succeeded")
+
+-- | `assertAtoms label expected actual tol`: |expected - actual| <= tol (atoms).
+assertAtoms : Text -> Numeric 0 -> Numeric 0 -> Numeric 0 -> Script ()
+assertAtoms label expected actual tol =
+  let d = if expected >= actual then expected - actual else actual - expected
+  in if d <= tol then pure ()
+     else abort (label <> ": expected " <> show expected <> ", got " <> show actual <> " (tolerance " <> show tol <> " atoms)")
+
+-- | Equality with a labelled message.
+assertEqual : (Eq a, Show a) => Text -> a -> a -> Script ()
+assertEqual label expected actual =
+  if expected == actual then pure ()
+  else abort (label <> ": expected " <> show expected <> ", got " <> show actual)
+
+-- | A boolean check with a labelled message.
+assertTrue : Text -> Bool -> Script ()
+assertTrue label ok = if ok then pure () else abort (label <> ": assertion failed")
+
+-- | Short party name for messages ("senior1::1220..." -> "senior1").
+shortName : Party -> Text
+shortName p = case T.splitOn "::" (partyToText p) of
+  (n :: _) -> n
+  [] -> partyToText p
+
+-- | Relative time helper re-exported for test modules.
+secondsRel : Int -> RelTime
+secondsRel = seconds
+
+-- =======================================================================================
+-- Labs layer (E1.2): governance, KYC membership, oracle config, receipts
+-- =======================================================================================
+--
+-- Who submits what (and why it is allowed):
+--   * `labs-ops` submits ONLY during bootstrap (ADR 7.3: single-hosted at threshold 1 while
+--     it creates `OpsRules`, `PassportIndex` and `OracleConfig`). Afterwards every ops
+--     action goes through an `OpsRules` vote (`opsVote`) or a delegation.
+--   * Members, the issuer and the KYC officer read ops / compliance contracts with
+--     `readAs` rights (they are co-hosted with labs-ops / labs-compliance).
+--   * Users get the `FreezeList` by EXPLICIT DISCLOSURE (`queryDisclosure` by compliance)
+--     for the one command that needs it (a receipt transfer).
+
+-- | KYC expiry of every setup credential: start + 730 d (c.0 step 5).
+credentialExpiry : Time
+credentialExpiry = addRelTime start (days 730)
+
+-- | The governance members, in proposal order.
+govMembers : World -> [Party]
+govMembers w = [w.mLabs, w.mTrustee, w.mAdmin]
+
+-- | Parties that `setupLabs` screens and credentials (c.0 step 5): every user, the host,
+-- the protocol members (tier Protocol) and the TW supplier (with the legal-review flag).
+-- Not credentialed: `outsider` (never screened), `retail`, `sanctioned`.
+credentialedParties : World -> [(Party, MemberTier, Text, [Text])]
+credentialedParties w =
+  map (\p -> (p, Participant, "US", [])) (users w)
+  <> [ (w.host1, Participant, "US", [])
+     , (w.treasury, Protocol, "US", [])
+     , (w.desk, Protocol, "US", [])
+     , (w.twSupplier, Participant, "TW", [twLegalReviewFlag]) ]
+
+-- | c.0 steps 2, 5, 6 on top of `setupBase` (steps 1, 3, 4, 7, 8):
+--   L1 bootstrap as labs-ops: `OpsRules` (members, threshold 2), `PassportIndex`,
+--      `OracleConfig` (TCPI-B200, 8400 bps, 2 days, the harness keyset hash);
+--   L2 compliance bootstrap: `ComplianceDelegation` to the KYC officer (provider pinned,
+--      unfreeze threshold 2 of the governance members) and the empty `FreezeList`;
+--   L3 a CLEAR institutional screening and a credential (expiry start + 730 d) for every
+--      party of `credentialedParties`;
+--   L4 votes (mLabs proposes, mTrustee approves, mLabs executes): register passport P-1,
+--      create the Parity `IssuerDelegation`.
+setupLabs : Text -> Script World
+setupLabs suffix = do
+  w <- setupBase suffix
+  -- L1
+  _ <- submit w.ops do
+    createCmd OpsRules with ops = w.ops; members = govMembers w; threshold = 2
+  _ <- submit w.ops do
+    createCmd PassportIndex with ops = w.ops; registered = Set.empty
+  _ <- submit w.ops do
+    createCmd OracleConfig with
+      ops = w.ops
+      indexId = tcpiIndexId
+      feedPublisher = w.petahourOracle
+      universeId = harnessUniverseId
+      expectedKeysetHash = keysetHash w.keyset
+      haircutBps = defaultHaircutBps
+      maxStaleness = days 2
+  -- L2
+  _ <- submit w.compliance do
+    createCmd ComplianceDelegation with
+      compliance = w.compliance
+      officer = w.kycOfficer
+      ops = w.ops
+      provider = w.kycProvider
+      members = govMembers w
+      threshold = 2
+  _ <- submit w.compliance do
+    createCmd FreezeList with compliance = w.compliance; ops = w.ops; frozen = Set.empty; version = 1
+  -- L3
+  forA_ (credentialedParties w) \(p, tier, country, flags) -> do
+    sc <- screen w p Clear "institutional" country flags
+    _ <- issueCredential w sc tier credentialExpiry
+    pure ()
+  -- L4
+  (idxCid, _) <- passportIndex w
+  _ <- opsVote w RegisterPassport with indexCid = idxCid; passportId = passportP1
+  _ <- opsVote w (createIssuerAction w Parity)
+  pure w
+
+-- | The `CreateIssuerDelegation` action for the harness issuer in `mode`.
+createIssuerAction : World -> Mode -> OpsAction
+createIssuerAction w mode = CreateIssuerDelegation with
+  issuer = w.issuer
+  mode
+  universeId = harnessUniverseId
+  compliance = w.compliance
+  passportRegistry = w.petahourRegistry
+
+-- ---------------------------------------------------------------------------------------
+-- Governance helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | The active `OpsRules` (exactly one).
+opsRules : World -> Script (ContractId OpsRules)
+opsRules w = do
+  xs <- queryFilter @OpsRules w.mLabs (\r -> r.ops == w.ops)
+  case xs of
+    [(cid, _)] -> pure cid
+    _ -> abort ("expected exactly one OpsRules, found " <> show (length xs))
+
+-- | A member proposes `action`, open until `expiresAt`.
+tryPropose : World -> Party -> OpsAction -> Time -> Script (Either SubmitError (ContractId OpsVote))
+tryPropose w proposer action expiresAt = do
+  rules <- opsRules w
+  trySubmit proposer (exerciseCmd rules OpsRules_Propose with proposer; action; expiresAt)
+
+-- | A member approves a vote.
+tryApprove : Party -> ContractId OpsVote -> Script (Either SubmitError (ContractId OpsVote))
+tryApprove approver voteCid = trySubmit approver (exerciseCmd voteCid OpsVote_Approve with approver)
+
+-- | A member executes a vote (with `readAs labs-ops`, see the section header).
+tryExecute : World -> Party -> ContractId OpsVote -> Script (Either SubmitError OpsResult)
+tryExecute w executor voteCid = do
+  rules <- opsRules w
+  trySubmit (actAs executor <> readAs w.ops) (exerciseCmd rules OpsRules_Execute with executor; voteCid)
+
+-- | The standard 2-of-3 vote: mLabs proposes (expiry now + 1 d), mTrustee approves,
+-- mLabs executes. Aborts on any failure.
+opsVote : World -> OpsAction -> Script OpsResult
+opsVote w action = do
+  now <- getTime
+  v1 <- expectOk "propose" (tryPropose w w.mLabs action (addRelTime now (days 1)))
+  v2 <- expectOk "approve" (tryApprove w.mTrustee v1)
+  expectOk "execute" (tryExecute w w.mLabs v2)
+
+-- | The active oracle config (as ops sees it).
+oracleConfig : World -> Script (ContractId OracleConfig, OracleConfig)
+oracleConfig w = do
+  xs <- queryFilter @OracleConfig w.ops (\c -> c.ops == w.ops && c.indexId == tcpiIndexId)
+  case xs of
+    [x] -> pure x
+    _ -> abort ("expected exactly one OracleConfig, found " <> show (length xs))
+
+-- | The active passport index (exactly one).
+passportIndex : World -> Script (ContractId PassportIndex, PassportIndex)
+passportIndex w = do
+  xs <- queryFilter @PassportIndex w.ops (\i -> i.ops == w.ops)
+  case xs of
+    [x] -> pure x
+    _ -> abort ("expected exactly one PassportIndex, found " <> show (length xs))
+
+-- | The capacity registry entry of a passport (exactly one).
+capacityOf : World -> Text -> Script (ContractId CapacityRegistry, CapacityRegistry)
+capacityOf w passportId = do
+  xs <- queryFilter @CapacityRegistry w.ops (\c -> c.ops == w.ops && c.passportId == passportId)
+  case xs of
+    [x] -> pure x
+    _ -> abort ("expected exactly one CapacityRegistry for " <> passportId <> ", found " <> show (length xs))
+
+-- | The active issuer delegation of the harness issuer in `mode`.
+issuerDelegationOf : World -> Mode -> Script (ContractId IssuerDelegation, IssuerDelegation)
+issuerDelegationOf w mode = do
+  xs <- queryFilter @IssuerDelegation w.issuer (\d -> d.ops == w.ops && d.issuer == w.issuer && d.mode == mode)
+  case xs of
+    (x :: _) -> pure x
+    [] -> abort ("no IssuerDelegation for mode " <> show mode)
+
+-- ---------------------------------------------------------------------------------------
+-- KYC helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | The mock provider's case reference: sha256(name | party) truncated to 16 hex.
+caseRefOf : Party -> Text
+caseRefOf p = T.take 16 (sha256Text (shortName p <> "|" <> partyToText p))
+
+-- | The provider screens `subject` now.
+screen : World -> Party -> ScreeningDecision -> Text -> Text -> [Text] -> Script (ContractId ScreeningResult)
+screen w subject decision investorClass country flags = do
+  now <- getTime
+  submit w.kycProvider do
+    createCmd ScreeningResult with
+      provider = w.kycProvider
+      compliance = w.compliance
+      subject
+      caseRef = caseRefOf subject
+      decision
+      investorClass
+      country
+      flags
+      screenedAt = now
+
+-- | The compliance delegation of the harness officer.
+complianceDelegation : World -> Script (ContractId ComplianceDelegation)
+complianceDelegation w = do
+  xs <- queryFilter @ComplianceDelegation w.kycOfficer (\d -> d.compliance == w.compliance && d.officer == w.kycOfficer)
+  case xs of
+    [(cid, _)] -> pure cid
+    _ -> abort ("expected exactly one ComplianceDelegation, found " <> show (length xs))
+
+-- | The officer issues a credential from a screening (readAs compliance: the officer works
+-- for labs-compliance and sees its contracts).
+tryIssueCredential : World -> ContractId ScreeningResult -> MemberTier -> Time -> Script (Either SubmitError (ContractId LabsMember))
+tryIssueCredential w screeningCid tier kycExpiry = do
+  cd <- complianceDelegation w
+  trySubmit (actAs w.kycOfficer <> readAs w.compliance)
+    (exerciseCmd cd Compliance_Issue with screeningCid; tier; kycExpiry)
+
+-- | `tryIssueCredential`, which must succeed.
+issueCredential : World -> ContractId ScreeningResult -> MemberTier -> Time -> Script (ContractId LabsMember)
+issueCredential w screeningCid tier kycExpiry =
+  expectOk "issue credential" (tryIssueCredential w screeningCid tier kycExpiry)
+
+-- | The active credential of `p`, if any.
+credentialOf : World -> Party -> Script (Optional (ContractId LabsMember, LabsMember))
+credentialOf w p = do
+  xs <- queryFilter @LabsMember w.compliance (\c -> c.member == p && c.compliance == w.compliance)
+  case xs of
+    [] -> pure None
+    (x :: _) -> pure (Some x)
+
+-- | The active credential of `p`; aborts if there is none.
+credentialCidOf : World -> Party -> Script (ContractId LabsMember)
+credentialCidOf w p = do
+  o <- credentialOf w p
+  case o of
+    Some (cid, _) -> pure cid
+    None -> abort ("no credential for " <> shortName p)
+
+-- | The active freeze list (exactly one).
+currentFreeze : World -> Script (ContractId FreezeList, FreezeList)
+currentFreeze w = do
+  xs <- queryFilter @FreezeList w.compliance (\f -> f.compliance == w.compliance && f.ops == w.ops)
+  case xs of
+    [x] -> pure x
+    _ -> abort ("expected exactly one FreezeList, found " <> show (length xs))
+
+-- | The officer freezes `p`.
+tryFreeze : World -> Party -> Script (Either SubmitError (ContractId FreezeList))
+tryFreeze w p = do
+  cd <- complianceDelegation w
+  (fcid, _) <- currentFreeze w
+  trySubmit (actAs w.kycOfficer <> readAs w.compliance)
+    (exerciseCmd cd Compliance_Freeze with freezeCid = fcid; party = p)
+
+-- | The officer unfreezes `p`, with the listed members co-submitting as approvals.
+tryUnfreeze : World -> Party -> [Party] -> Script (Either SubmitError (ContractId FreezeList))
+tryUnfreeze w p approvals = do
+  cd <- complianceDelegation w
+  (fcid, _) <- currentFreeze w
+  trySubmit (actAs (w.kycOfficer :: approvals) <> readAs w.compliance)
+    (exerciseCmd cd Compliance_Unfreeze with freezeCid = fcid; party = p; approvals)
+
+-- | The officer renews `p`'s credential to `kycExpiry`.
+tryRenew : World -> Party -> Time -> Script (Either SubmitError (ContractId LabsMember))
+tryRenew w p kycExpiry = do
+  cd <- complianceDelegation w
+  credentialCid <- credentialCidOf w p
+  trySubmit (actAs w.kycOfficer <> readAs w.compliance)
+    (exerciseCmd cd Compliance_Renew with credentialCid; kycExpiry)
+
+-- ---------------------------------------------------------------------------------------
+-- Passport and receipt helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | A new passport `passportId` for `host` (registry-signed, readers = Labs parties), its
+-- attestation allocator and one attestation (issuedAt = now, validUntil = now + 30 d,
+-- keys 0 and 2), registered in the passport index through a vote. Returns the passport.
+newPassport : World -> Text -> Party -> Text -> Int -> Script (ContractId ComputePassport)
+newPassport w passportId host sku gpuCount = do
+  now <- getTime
+  let labsR = labsReaders w
+  pcid <- submit w.petahourRegistry do
+    createCmd ComputePassport with
+      registry = w.petahourRegistry
+      readers = labsR
+      passportId
+      host
+      sku
+      gpuCount
+      suspended = False
+      teeKeyHex = keccak256Text ("demo-tee-key|" <> passportId)
+  _ <- submit w.petahourRegistry do
+    createCmd AttestationState with
+      registry = w.petahourRegistry
+      readers = labsR
+      passportId
+      lastIssuedAt = None
+      keyset = w.keyset
+      universeId = harnessUniverseId
+  _ <- expectOk "attestation" (tryRecordAttestation w (defaultAttestationFields passportId now (addRelTime now (days 30))) [0, 2])
+  (idxCid, _) <- passportIndex w
+  _ <- opsVote w RegisterPassport with indexCid = idxCid; passportId
+  pure pcid
+
+-- | The most recent attestation of a passport.
+latestAttestation : World -> Text -> Script (ContractId PodAttestation, PodAttestation)
+latestAttestation w passportId = do
+  xs <- queryFilter @PodAttestation w.petahourRegistry (\a -> a.passportId == passportId)
+  case sortOn (\(_, a) -> a.issuedAt) xs of
+    [] -> abort ("no attestation for " <> passportId)
+    ys -> pure (last ys)
+
+-- | The custodian's bailment record (location TPE-DC1; readers ops and issuer).
+bailment : World -> Text -> Party -> Int -> Time -> Script (ContractId BailmentRecord)
+bailment w passportId host hours expiry = submit w.custodian do
+  createCmd BailmentRecord with
+    custodian = w.custodian
+    readers = [w.ops, w.issuer]
+    passportId
+    host
+    gpuHours = hours
+    expiry
+    bailmentHash = sha256Text ("{\"passportId\":\"" <> passportId <> "\",\"host\":\"" <> partyToText host
+                               <> "\",\"gpuHours\":" <> show hours <> ",\"expiry\":" <> show (microsSinceEpoch expiry)
+                               <> ",\"location\":\"TPE-DC1\"}")
+    location = "TPE-DC1"
+
+-- | One receipt mint, all inputs explicit (so a test can break exactly one of them).
+data MintArgs = MintArgs with
+    mHost : Party
+    mPassportId : Text
+    mSku : Text
+    mHours : Int
+    mExpiry : Time
+    mMintTime : Time
+    mBailmentHours : Int
+    mBailmentExpiry : Time
+    mReceiptId : Text
+    mMode : Mode
+  deriving (Eq, Show)
+
+-- | A consistent mint on `passportId` (sku B200) for `host`: `hours` hours, expiry
+-- `expirySeconds` after the current time, mintTime = now, a matching bailment.
+mintArgs : World -> Text -> Party -> Int -> Int -> Script MintArgs
+mintArgs w passportId host hours expirySeconds = do
+  now <- getTime
+  (_, cap) <- capacityOf w passportId
+  let expiry = plusSeconds now expirySeconds
+  pure MintArgs with
+    mHost = host; mPassportId = passportId; mSku = "B200"; mHours = hours; mExpiry = expiry; mMintTime = now
+    mBailmentHours = hours; mBailmentExpiry = expiry
+    mReceiptId = passportId <> "#" <> show (cap.receiptsIssued + 1)
+    mMode = Parity
+
+-- | Run a mint: the custodian records the bailment, the host files the request, and the
+-- issuer approves it (actAs issuer, readAs ops). The host's credential is used if it has
+-- one; otherwise another member's credential is passed, which the ledger must refuse
+-- (labs/NotEligible: credential of another party).
+tryMint : World -> MintArgs -> Script (Either SubmitError (ContractId WarehouseReceipt))
+tryMint w a = do
+  bcid <- bailment w a.mPassportId a.mHost a.mBailmentHours a.mBailmentExpiry
+  rcid <- submit a.mHost do
+    createCmd ReceiptMintRequest with
+      host = a.mHost
+      ops = w.ops
+      requestId = "req-" <> a.mReceiptId
+      passportId = a.mPassportId
+      sku = a.mSku
+      gpuHours = a.mHours
+      expiry = a.mExpiry
+      bailmentCid = bcid
+  (dcid, _) <- issuerDelegationOf w a.mMode
+  (capCid, _) <- capacityOf w a.mPassportId
+  (pcid, _) <- currentPassport w a.mPassportId
+  (attCid, _) <- latestAttestation w a.mPassportId
+  cred <- credentialOf w a.mHost
+  credCid <- case cred of
+    Some (cid, _) -> pure cid
+    None -> credentialCidOf w w.anyone
+  (fcid, _) <- currentFreeze w
+  trySubmit (actAs w.issuer <> readAs w.ops) do
+    exerciseCmd dcid Issuer_ApproveMint with
+      requestCid = rcid
+      capacityCid = capCid
+      passportCid = pcid
+      attestationCid = attCid
+      credentialCid = credCid
+      freezeCid = fcid
+      mintTime = a.mMintTime
+      receiptId = a.mReceiptId
+
+-- | c.0 `mintReceipt w host hours expirySeconds`: a Parity mint on passport P-1.
+mintReceipt : World -> Party -> Int -> Int -> Script (ContractId WarehouseReceipt)
+mintReceipt w host hours expirySeconds = do
+  a <- mintArgs w passportP1 host hours expirySeconds
+  expectOk "mintReceipt" (tryMint w a)
+
+-- | The FreezeList as a disclosed contract (compliance hands out its created-event blob).
+freezeDisclosure : World -> Script (ContractId FreezeList, Disclosure)
+freezeDisclosure w = do
+  (fcid, _) <- currentFreeze w
+  od <- queryDisclosure w.compliance fcid
+  case od of
+    Some d -> pure (fcid, d)
+    None -> abort "no disclosure for the FreezeList"
+
+-- | `to` accepts a receipt offer with the given credential and the disclosed freeze list.
+tryAcceptOffer : World -> Party -> ContractId ReceiptTransferOffer -> ContractId LabsMember -> [Disclosure] -> Script (Either SubmitError (ContractId WarehouseReceipt))
+tryAcceptOffer w to offerCid credentialCid extra = do
+  (fcid, fd) <- freezeDisclosure w
+  trySubmit (actAs to <> disclose fd <> discloseMany extra)
+    (exerciseCmd offerCid ReceiptOffer_Accept with credentialCid; freezeCid = fcid)
+
+-- | c.0 `transferReceipt`: `from` offers, `to` accepts with its own credential.
+transferReceipt : World -> ContractId WarehouseReceipt -> Party -> Party -> Script (ContractId WarehouseReceipt)
+transferReceipt w receiptCid from to = do
+  offerCid <- submit from do exerciseCmd receiptCid Receipt_OfferTransfer with newOwner = to
+  credCid <- credentialCidOf w to
+  expectOk "transferReceipt" (tryAcceptOffer w to offerCid credCid [])
+
+-- | A daily reserve attestation by the cash registry's admin: `holdingsTotal` is the sum
+-- of USDCx owned by labs-ops (unlocked), `claimedTotal` what the pools and treasury claim.
+attestReserve : World -> Decimal -> [Text] -> Script (ContractId ReserveAttestation)
+attestReserve w claimedTotal refs = do
+  now <- getTime
+  held <- cashOf w w.ops
+  submit w.usdcxAdmin do
+    createCmd ReserveAttestation with
+      attestor = w.usdcxAdmin
+      ops = w.ops
+      asOf = now
+      holdingsTotal = held
+      claimedTotal
+      snapshotRefs = refs
+      matches = reserveMatches held claimedTotal
+
+-- =======================================================================================
+-- Pool layer (E1.4a): pools, intents and batches on the ledger
+-- =======================================================================================
+--
+-- How a pool operation travels through the ledger (b.9.7 - b.9.10):
+--   1. A governance vote (`CreatePool`) creates the pool: its `PoolConfig`, the single
+--      writer `PoolLedger`, the `TreasuryLedger`, the `IntentFactory` (front door) and the
+--      `BatcherDelegation`.
+--   2. A user who brings cash locks it first with a CIP-56-shaped ALLOCATION (sender =
+--      user, receiver and executor = labs-ops, settleBefore = the intent's deadline), then
+--      exercises `IntentFactory_Submit`. The factory and the config are signed by
+--      labs-ops alone, so the user attaches them by EXPLICIT DISCLOSURE (labs-ops hands out
+--      the created-event blobs); the user's own credential is visible to the user.
+--   3. The batcher applies intents through `BatcherDelegation.Batch_Apply`, submitting
+--      with `readAs labs-ops` (it is co-hosted with labs-ops, so it sees the pool's
+--      contracts). The ledger checks the order (class, requestedAt, intentId), the
+--      sequence number, the clock and the reserve; every number is computed in Daml.
+--   4. Contract ids change on every batch (archive-and-replace), so the helpers below look
+--      the current ones up with a query as labs-ops, like `currentFeed`.
+-- A `World` holds no pool: helpers without a pool argument act on `defaultPoolId`; the
+-- `...In` variants take one (T-BATCH-01 runs two pools side by side).
+
+-- | The c.0 pool: `PoolId "B200" "2028Q1"` (the sku of passport P-1).
+defaultPoolId : PoolId
+defaultPoolId = PoolId with sku = "B200"; bucket = "2028Q1"
+
+-- | A pool of the same sku in another maturity bucket (for side-by-side tests).
+poolIdOf : Text -> PoolId
+poolIdOf bucket = PoolId with sku = "B200"; bucket
+
+-- | c.0 `defaultParams`: the b.9.2 defaults, Parity, maturity start + 400 d.
+defaultParams : PoolParams
+defaultParams = defaultPoolParams "B200" (addRelTime start (days 400))
+
+-- | The `PoolConfigData` of pool `pid` with economic parameters `params` and the c.0
+-- limits (escapeGrace 2 d, maxItems 100, maxPerRequester 5).
+poolConfigData : World -> PoolId -> PoolParams -> Script PoolConfigData
+poolConfigData w pid params = do
+  (oracleCfgCid, _) <- oracleConfig w
+  pure PoolConfigData with
+    poolId = pid
+    mode = params.mode
+    maturity = params.maturity
+    cashInstrument = w.usdcx
+    cashRegistryCid = cashRegistry w
+    opsPreapprovalCid = toInterfaceContractId @AnyPreapproval (preapprovalOf w w.ops)
+    lltvWad = atomsToWad params.lltvWad
+    aprWad = atomsToWad params.aprWad
+    incentiveWad = atomsToWad params.incentiveWad
+    originationFeeBps = params.originationFeeBps
+    curatorFeeBps = params.curatorFeeBps
+    seniorYieldBps = params.seniorYieldBps
+    licenceBps = params.licenceBps
+    curator = w.curator
+    treasury = w.treasury
+    petahour = w.petahour
+    oracleCfgCid
+    escapeGrace = days 2
+    maxItems = 100
+    maxPerRequester = 5
+    flNoticeSeconds = params.flNoticeSeconds
+    minFirstLossBps = params.minFirstLossBps
+    paymentDates = params.paymentDates
+    snapshotReaders = []
+
+-- | Create pool `pid` through a governance vote (launch time = now).
+setupPoolIn : World -> PoolId -> PoolParams -> Script ()
+setupPoolIn w pid params = do
+  config <- poolConfigData w pid params
+  now <- getTime
+  _ <- opsVote w CreatePool with
+    config
+    batcher = w.batcher
+    issuer = w.issuer
+    snapshotReaders = []
+    compliance = w.compliance
+    launchTime = now
+  pure ()
+
+-- | c.0 `setupWorld mode params`: the Labs layer (`setupLabs`) plus the default pool,
+-- created through a vote with `params` in `mode`.
+setupWorld : Mode -> PoolParams -> Script World
+setupWorld mode params = do
+  w <- setupLabs ""
+  setupPoolIn w defaultPoolId (params with mode = mode)
+  pure w
+
+-- | The single element of a query result, or abort.
+exactlyOne : Text -> [(ContractId t, t)] -> Script (ContractId t, t)
+exactlyOne what xs = case xs of
+  [x] -> pure x
+  _ -> abort ("expected exactly one " <> what <> ", found " <> show (length xs))
+
+-- | The pool's current ledger (as labs-ops sees it).
+ledgerOf : World -> PoolId -> Script (ContractId PoolLedger, PoolLedger)
+ledgerOf w pid = queryFilter @PoolLedger w.ops (\l -> l.ops == w.ops && l.poolId == pid) >>= exactlyOne "PoolLedger"
+
+-- | The pool's current treasury book.
+treasuryOf : World -> PoolId -> Script (ContractId TreasuryLedger, TreasuryLedger)
+treasuryOf w pid = queryFilter @TreasuryLedger w.ops (\t -> t.ops == w.ops && t.poolId == pid) >>= exactlyOne "TreasuryLedger"
+
+-- | The pool's current intent factory.
+factoryOf : World -> PoolId -> Script (ContractId IntentFactory, IntentFactory)
+factoryOf w pid = queryFilter @IntentFactory w.ops (\f -> f.ops == w.ops && f.poolId == pid) >>= exactlyOne "IntentFactory"
+
+-- | The config the pool's ledger points to.
+poolConfigOf : World -> PoolId -> Script (ContractId PoolConfig, PoolConfig)
+poolConfigOf w pid = do
+  (_, l) <- ledgerOf w pid
+  oc <- queryContractId w.ops l.configCid
+  case oc of
+    Some c -> pure (l.configCid, c)
+    None -> abort "the ledger's PoolConfig is not active"
+
+-- | The pool's batcher delegation.
+delegationOf : World -> PoolId -> Script (ContractId BatcherDelegation, BatcherDelegation)
+delegationOf w pid = queryFilter @BatcherDelegation w.ops (\d -> d.ops == w.ops && d.poolId == pid) >>= exactlyOne "BatcherDelegation"
+
+-- | A borrower's position in the pool, if it exists.
+positionOf : World -> PoolId -> Party -> Text -> Script (Optional (ContractId LoanPosition, LoanPosition))
+positionOf w pid borrower positionId = do
+  xs <- queryFilter @LoanPosition w.ops (\p -> p.poolId == pid && p.borrower == borrower && p.positionId == positionId)
+  case xs of
+    [] -> pure None
+    [x] -> pure (Some x)
+    _ -> abort ("more than one LoanPosition " <> positionId)
+
+-- | A holder's tranche holdings in the pool.
+holdingsIn : World -> PoolId -> Party -> Tranche -> Script [(ContractId TrancheHolding, TrancheHolding)]
+holdingsIn w pid owner tranche =
+  queryFilter @TrancheHolding w.ops (\h -> h.poolId == pid && h.owner == owner && h.tranche == tranche)
+
+-- | A holder's share total in one tranche of the pool.
+sharesIn : World -> PoolId -> Party -> Tranche -> Script (Numeric 12)
+sharesIn w pid owner tranche = sum . map (\(_, h) -> h.shares) <$> holdingsIn w pid owner tranche
+
+-- | c.0 `poolView`: the pool's books as the ledger holds them (all amounts in atoms).
+data PoolView = PoolView with
+    market : MarketState
+    vault : VaultState
+    treasury : TreasuryState
+    batchSeq : Int
+    lastBatchAt : Time
+  deriving (Eq, Show)
+
+-- | The view of pool `pid`.
+poolViewIn : World -> PoolId -> Script PoolView
+poolViewIn w pid = do
+  (_, l) <- ledgerOf w pid
+  (_, t) <- treasuryOf w pid
+  pure PoolView with market = l.market; vault = l.vault; treasury = t.state; batchSeq = l.batchSeq; lastBatchAt = l.lastBatchAt
+
+-- | The view of the default pool.
+poolView : World -> Script PoolView
+poolView w = poolViewIn w defaultPoolId
+
+-- | c.0 `checkReserve` (T-RES-01): the USDCx labs-ops owns (unlocked) equals what every
+-- pool book (idle + marketCash) and every treasury book (cash) claims. The batch checks the
+-- same per list inside the transaction (labs/ReserveMismatch); this is the outside view.
+checkReserve : World -> Script ()
+checkReserve w = do
+  held <- cashOf w w.ops
+  ls <- queryFilter @PoolLedger w.ops (\l -> l.ops == w.ops)
+  ts <- queryFilter @TreasuryLedger w.ops (\t -> t.ops == w.ops)
+  let pools = sum (map (\(_, l) -> atomsToUsd (l.vault.idle + l.market.marketCash)) ls)
+      treasuries = sum (map (\(_, t) -> atomsToUsd t.state.cash) ts)
+  assertEqual "checkReserve (ops USDCx == pool books + treasury books)" (pools + treasuries) held
+
+-- ---------------------------------------------------------------------------------------
+-- Intents
+-- ---------------------------------------------------------------------------------------
+
+-- | One intent submission with every input explicit, so a test can break exactly one.
+data IntentSpec = IntentSpec with
+    pool : PoolId
+    who : Party
+    intentId : Text
+    op : IntentOp
+    allocAmount : Optional Decimal     -- ^ cash to lock; None = no allocation
+    allocReceiver : Party              -- ^ leg receiver (labs-ops when correct)
+    requestedAt : Time
+    deadline : Time
+    withCredential : Bool              -- ^ pass the requester's credential (if it has one)
+  deriving (Eq, Show)
+
+-- | The correct spec: allocation = the op's inbound amount to labs-ops, requestedAt = now,
+-- deadline = now + 1 d, the requester's own credential.
+intentSpec : World -> PoolId -> Party -> Text -> IntentOp -> Script IntentSpec
+intentSpec w pid who intentId op = do
+  now <- getTime
+  pure IntentSpec with
+    pool = pid
+    who
+    intentId
+    op
+    allocAmount = inboundAmount op
+    allocReceiver = w.ops
+    requestedAt = now
+    deadline = addRelTime now (days 1)
+    withCredential = True
+
+-- | Submit an intent as its requester; returns the ledger's verdict. The allocation (if
+-- any) is created first, from all of the requester's unlocked USDCx.
+tryIntent : World -> IntentSpec -> Script (Either SubmitError (ContractId PoolIntent))
+tryIntent w s = do
+  (factoryCid, f) <- factoryOf w s.pool
+  ofd <- queryDisclosure w.ops factoryCid
+  ocd <- queryDisclosure w.ops f.configCid
+  (fd, cd) <- case (ofd, ocd) of
+    (Some fd, Some cd) -> pure (fd, cd)
+    _ -> abort "no disclosure for the factory or the config"
+  allocationCid <- case s.allocAmount of
+    None -> pure None
+    Some amount -> do
+      inputs <- map fst <$> unlockedOf w s.who
+      let spec = AllocationSpecification with
+            settlement = SettlementInfo with
+              executor = w.ops
+              settlementRef = s.intentId
+              requestedAt = s.requestedAt
+              allocateBefore = s.deadline
+              settleBefore = s.deadline
+              meta = emptyMetadata
+            transferLegId = "leg-0"
+            transferLeg = TransferLeg with
+              sender = s.who
+              receiver = s.allocReceiver
+              amount
+              instrumentId = w.usdcx
+              meta = emptyMetadata
+      cid <- submit s.who do
+        exerciseCmd w.usdcxRulesCid UsdcxRules_Allocate with sender = s.who; inputs; spec
+      pure (Some (toInterfaceContractId @Allocation cid))
+  credentialCid <- if s.withCredential then fmap fst <$> credentialOf w s.who else pure None
+  trySubmit (actAs s.who <> disclose fd <> disclose cd) do
+    exerciseCmd factoryCid IntentFactory_Submit with
+      requester = s.who
+      intentId = s.intentId
+      op = s.op
+      allocationCid
+      credentialCid
+      requestedAt = s.requestedAt
+      deadline = s.deadline
+
+-- | Submit a correct intent to pool `pid`; it must be accepted.
+submitIntentIn : World -> PoolId -> Party -> Text -> IntentOp -> Script (ContractId PoolIntent)
+submitIntentIn w pid who intentId op = do
+  s <- intentSpec w pid who intentId op
+  expectOk ("intent " <> intentId) (tryIntent w s)
+
+-- | `submitIntentIn` on the default pool.
+submitIntent : World -> Party -> Text -> IntentOp -> Script (ContractId PoolIntent)
+submitIntent w = submitIntentIn w defaultPoolId
+
+-- ---------------------------------------------------------------------------------------
+-- Batches
+-- ---------------------------------------------------------------------------------------
+
+-- | The batch item of an intent with its order key: the requester's current position (if
+-- the op touches one) and the requester's preapproval for payouts.
+intentItemIn : World -> PoolId -> ContractId PoolIntent -> Script (OrderKey, BatchItem)
+intentItemIn w pid intentCid = do
+  oi <- queryContractId w.ops intentCid
+  i <- case oi of
+    Some i -> pure i
+    None -> abort "intentItemIn: the intent is not active"
+  positionCid <- case opPositionRef i.requester i.op of
+    None -> pure None
+    Some (borrower, positionId) -> fmap fst <$> positionOf w pid borrower positionId
+  let payout = toInterfaceContractId @AnyPreapproval (preapprovalOf w i.requester)
+  pure (intentOrderKey i, intentItem intentCid positionCid (Some payout))
+
+-- | The arguments of a batch of `items` (in the given order) at batchTime = now.
+batchArgsIn : World -> PoolId -> BatchMode -> [BatchItem] -> Script BatchArgs
+batchArgsIn w pid mode items = do
+  now <- getTime
+  (_, l) <- ledgerOf w pid
+  (treasuryCid, _) <- treasuryOf w pid
+  (feedCid, _) <- currentFeed w
+  (freezeCid, _) <- currentFreeze w
+  satellites <- satellitesOf w pid
+  pure BatchArgs with
+    batchTime = now
+    expectedSeq = l.batchSeq
+    mode
+    items
+    treasuryCid
+    feedCid
+    freezeCid
+    petahourPreapproval = toInterfaceContractId @AnyPreapproval (preapprovalOf w w.petahour)
+    satellites
+    batchRef = poolIdText pid <> "#" <> show l.batchSeq
+
+-- | The pool's current read-only satellites (b.9.11), if it has them (E1.4b).
+satellitesOf : World -> PoolId -> Script (Optional SatelliteCids)
+satellitesOf w pid = do
+  ls <- queryFilter @LicenceLedger w.ops (\x -> x.ops == w.ops && x.poolId == pid)
+  cs <- queryFilter @CuratorFeeLedger w.ops (\x -> x.ops == w.ops && x.poolId == pid)
+  ss <- queryFilter @PoolSnapshot w.ops (\x -> x.ops == w.ops && x.poolId == pid)
+  pure $ case (ls, cs, ss) of
+    ([(licenceCid, _)], [(curatorCid, _)], [(snapshotCid, _)]) -> Some SatelliteCids with licenceCid; curatorCid; snapshotCid
+    _ -> None
+
+-- | Apply a batch as `batcher` through the pool's delegation (actAs batcher, readAs ops).
+tryBatchArgsAs : World -> PoolId -> Party -> BatchArgs -> Script (Either SubmitError BatchResult)
+tryBatchArgsAs w pid batcher args = do
+  (delegationCid, _) <- delegationOf w pid
+  (ledgerCid, _) <- ledgerOf w pid
+  trySubmit (actAs batcher <> readAs w.ops) do
+    exerciseCmd delegationCid Batch_Apply with ledgerCid; args
+
+-- | Apply a batch as the harness batcher.
+tryBatchArgs : World -> PoolId -> BatchArgs -> Script (Either SubmitError BatchResult)
+tryBatchArgs w pid = tryBatchArgsAs w pid w.batcher
+
+-- | Sort the intents into the ledger's order and apply them as one batch.
+tryBatchIn : World -> PoolId -> BatchMode -> [ContractId PoolIntent] -> Script (Either SubmitError BatchResult)
+tryBatchIn w pid mode intentCids = do
+  keyed <- forA intentCids (intentItemIn w pid)
+  args <- batchArgsIn w pid mode (sortItems keyed)
+  tryBatchArgs w pid args
+
+-- | `tryBatchIn`, which must succeed; then `checkReserve`.
+batchIn : World -> PoolId -> BatchMode -> [ContractId PoolIntent] -> Script BatchResult
+batchIn w pid mode intentCids = do
+  r <- expectOk "batch" (tryBatchIn w pid mode intentCids)
+  checkReserve w
+  pure r
+
+-- | c.0 `batch w mode items` on the default pool (items = intents, sorted by the helper).
+batch : World -> BatchMode -> [ContractId PoolIntent] -> Script BatchResult
+batch w = batchIn w defaultPoolId
+
+-- | The fill of an outcome, or abort with the rejection.
+filledOf : ItemOutcome -> Script FillOutcome
+filledOf o = case o of
+  Filled {outcome} -> pure outcome
+  Rejected {ref, rejection} -> abort ("item " <> ref <> " rejected: " <> rejection.errorId <> " " <> show rejection.meta)
+
+-- | c.0 `single w requester op` in pool `pid`: submit the intent, run a 1-item Strict
+-- batch, then `checkReserve`. Returns the fill.
+singleIn : World -> PoolId -> Party -> IntentOp -> Script FillOutcome
+singleIn w pid requester op = do
+  now <- getTime
+  let intentId = "s-" <> show (microsSinceEpoch now) <> "-" <> shortName requester <> "-" <> opName op
+  cid <- submitIntentIn w pid requester intentId op
+  r <- batchIn w pid Strict [cid]
+  case r.outcomes of
+    [o] -> filledOf o
+    os -> abort ("single: expected one outcome, got " <> show (length os))
+
+-- | `singleIn` on the default pool.
+single : World -> Party -> IntentOp -> Script FillOutcome
+single w = singleIn w defaultPoolId
+
+-- ---------------------------------------------------------------------------------------
+-- Fixtures on the ledger
+-- ---------------------------------------------------------------------------------------
+
+-- | c.0 F-LEND in pool `pid`: senior1 deposits 10,000; junior1 2,000 first loss; the
+-- curator allocates 12,000; host1 mints 1,000 h (expiry now + 30 d), transfers the
+-- receipt to borrower1, who posts it as position "p1". One `single` per step.
+fLendOn : World -> PoolId -> Script ()
+fLendOn w pid = do
+  _ <- singleIn w pid w.senior1 (OpSeniorDeposit 10000.0)
+  _ <- singleIn w pid w.junior1 (OpFirstLossDeposit 2000.0)
+  _ <- singleIn w pid w.curator (OpCuratorAllocate 12000.0)
+  rc <- mintReceipt w w.host1 1000 (30 * 86400)
+  rc' <- transferReceipt w rc w.host1 w.borrower1
+  _ <- singleIn w pid w.borrower1 (OpPostCollateral "p1" [rc'])
+  pure ()
+
+-- | The escape lane (b.9.10): the requester applies its own risk-reducing intent as a
+-- one-item Strict batch through `PoolLedger_Escape` (controller = requester). The
+-- requester sees none of labs-ops's contracts, so every contract the batch reads is
+-- attached by EXPLICIT DISCLOSURE: the ledger, its config, the oracle config, the feed,
+-- the freeze list, the treasury book, labs-ops's cash holdings and the two preapprovals
+-- the batch may pay through (labs-ops's own and Petahour's).
+tryEscape : World -> Party -> ContractId PoolIntent -> Script (Either SubmitError BatchResult)
+tryEscape w requester intentCid = do
+  let pid = defaultPoolId
+  (ledgerCid, l) <- ledgerOf w pid
+  (treasuryCid, _) <- treasuryOf w pid
+  (oracleCid, _) <- oracleConfig w
+  (_, item) <- intentItemIn w pid intentCid
+  args <- batchArgsIn w pid Strict [item]
+  opsCash <- map fst <$> unlockedOf w w.ops
+  ds <- sequence
+    [ queryDisclosure w.ops ledgerCid, queryDisclosure w.ops l.configCid, queryDisclosure w.ops oracleCid
+    , queryDisclosure w.ops args.feedCid, queryDisclosure w.ops args.freezeCid, queryDisclosure w.ops treasuryCid
+    , queryDisclosure w.ops (preapprovalOf w w.ops), queryDisclosure w.ops (preapprovalOf w w.petahour) ]
+  cashDs <- forA opsCash (queryDisclosure w.ops)
+  satDs <- case args.satellites of
+    None -> pure []
+    Some s -> sequence [queryDisclosure w.ops s.licenceCid, queryDisclosure w.ops s.curatorCid, queryDisclosure w.ops s.snapshotCid]
+  trySubmit (actAs requester <> discloseMany (catOptionals (ds <> cashDs <> satDs))) do
+    exerciseCmd ledgerCid PoolLedger_Escape with requester; intentCid; args
+
+-- ---------------------------------------------------------------------------------------
+-- Petahour core membership (T-RCP-06)
+-- ---------------------------------------------------------------------------------------
+
+-- | A Petahour CORE membership: signed by the Petahour passport registry, i.e. the sister
+-- entity's own notion of "member". Test-only template (BUILD_SPEC c.2 T-RCP-06). Labs
+-- never reads it: Labs eligibility comes only from a `LabsMember` credential issued by the
+-- compliance party a pool pins. On Canton the two entities are separate signatories, so a
+-- core membership is simply a different contract type that no Labs choice accepts.
+template CoreMember
+  with
+    petahourRegistry : Party
+    member : Party
+  where
+    signatory petahourRegistry
+    observer member

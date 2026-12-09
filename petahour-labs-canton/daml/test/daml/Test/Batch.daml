@@ -1,0 +1,454 @@
+-- | T-BATCH (BUILD_SPEC c.2, b.9.10): batches on the ledger.
+--
+-- Canton/Daml concepts these tests exercise:
+--   * A batch is ONE Canton transaction: the batcher exercises
+--     `BatcherDelegation.Batch_Apply`, which exercises `PoolLedger_ApplyBatch` with
+--     labs-ops's authority. Inside, the items are folded over one pool state. If any check
+--     fails with `failWithStatus`, the whole transaction is rolled back: no intent is
+--     filled, no cash moves and the ledger keeps its sequence number (Strict mode).
+--   * Lenient mode turns a SOFT item failure into a `PoolIntent_Reject` (the requester's
+--     allocation is cancelled, so the cash is unlocked) and goes on with the next item.
+--     HARD failures (order, sequence, clock, size, reserve) always abort.
+--   * The ledger enforces the order of the items: class first (cures, liquidations,
+--     deposits, releases, borrows, redeems, housekeeping), then FIFO by `requestedAt`,
+--     then the intent id. The batcher cannot reorder to its advantage.
+--   * Every batch names the sequence number it expects (`expectedSeq`) and a `batchTime`
+--     in whole seconds that ledger time must be close to (at most 59 s behind, never
+--     ahead). A replayed or stale batch fails instead of applying twice.
+--
+-- The fixture `prelude` is the Python reference's T-BATCH prelude
+-- (tests/test_reference_batch.py) with a shorter wait: F-LEND, borrower1 borrows 1,000 on
+-- "p1", one day passes and a fresh print is published, so every op class has something to
+-- do. Every successful batch is followed by `checkReserve` (T-RES-01).
+module Test.Batch where
+
+import Daml.Script
+import DA.Foldable (forA_)
+import DA.Time (addRelTime, convertMicrosecondsToRelTime, seconds)
+
+import Labs.Errors (Rejection(..), labsId)
+import Labs.Governance
+import Labs.Pool.Batch
+import Labs.Pool.Intent (IntentOp(..), PoolIntent(..), PoolIntent_Cancel(..))
+import Labs.Pool.Position (LoanPosition(..))
+import Labs.Types
+import Test.Setup
+
+-- ---------------------------------------------------------------------------------------
+-- Fixture and helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | F-LEND in pool `pid`, then borrower1 borrows 1,000 (fee 5.00) on "p1".
+lentOn : World -> PoolId -> Script ()
+lentOn w pid = do
+  fLendOn w pid
+  fill <- singleIn w pid w.borrower1 (OpBorrow "p1" 1000.0 5.0)
+  assertAtoms "origination fee 5.00 (50 bps)" 5000000.0 fill.fee 0.0
+
+-- | The batch prelude on the default pool in `mode`: F-LEND, a 1,000 loan, one day, a
+-- fresh print. (A function, not a `Script` value: `dpm test` runs every top-level
+-- `Script` value as a test.)
+prelude : Mode -> Script World
+prelude mode = do
+  w <- setupWorld mode defaultParams
+  lentOn w defaultPoolId
+  advance 86400
+  _ <- publish w 3.68 False
+  pure w
+
+-- | The error id of a rejected outcome (abort if it was filled).
+rejectionOf : ItemOutcome -> Script Rejection
+rejectionOf o = case o of
+  Rejected {rejection} -> pure rejection
+  Filled {ref} -> abort ("item " <> ref <> " was filled, expected a rejection")
+
+-- | Expect a rejected outcome with `labs/<errorId>`.
+expectRejected : Text -> ItemOutcome -> Script ()
+expectRejected errorId o = do
+  r <- rejectionOf o
+  assertEqual "rejection id" (labsId errorId) (labsId r.errorId)
+
+-- | The numbers of a fill (everything except contract ids), for comparisons.
+fillNumbers : FillOutcome -> [Numeric 0]
+fillNumbers f =
+  [f.assetsIn, f.assetsOut, f.refund, f.sharesMinted, f.sharesBurned, f.fee, f.repaid, f.badDebt, f.seizedHourAtoms]
+
+-- | An outcome without contract ids: (ref, Right numbers) or (ref, Left rejection).
+outcomeNumbers : ItemOutcome -> (Text, Either Rejection [Numeric 0])
+outcomeNumbers o = case o of
+  Filled {ref, outcome} -> (ref, Right (fillNumbers outcome))
+  Rejected {ref, rejection} -> (ref, Left rejection)
+
+-- | The ledger's current sequence number of the default pool.
+seqNow : World -> Script Int
+seqNow w = do
+  (_, l) <- ledgerOf w defaultPoolId
+  pure l.batchSeq
+
+-- | True when the intent is still active (not filled, rejected or cancelled).
+intentActive : World -> ContractId PoolIntent -> Script Bool
+intentActive w cid = do
+  o <- queryContractId w.ops cid
+  pure (o /= None)
+
+-- | The twelve mixed items of the Python reference (traces.batch_items), in class order,
+-- all requested now. The first-loss redemption takes a tenth of junior1's shares.
+twelveIntents : World -> PoolId -> Script [ContractId PoolIntent]
+twelveIntents w pid = do
+  seniorHoldings <- map fst <$> holdingsIn w pid w.senior1 Senior
+  flHoldings <- holdingsIn w pid w.junior1 FirstLoss
+  let flShares = sum (map (\(_, h) -> h.shares) flHoldings)
+      tenth = flShares / 10.0
+      s = submitIntentIn w pid
+  sequence
+    [ s w.borrower1 "c01" (OpRepay "p1" 100.0)
+    , s w.senior2 "d02" (OpSeniorDeposit 1000.0)
+    , s w.senior2 "d03" (OpFirstLossDeposit 200.0)
+    , s w.anyone "d04" (OpDonate 1.0)
+    , s w.curator "d05" (OpCuratorAllocate 1000.0)
+    , s w.curator "r06" (OpCuratorDeallocate 100.0)
+    , s w.borrower1 "b07" (OpBorrow "p1" 200.0 200.0)
+    , s w.senior1 "x08" (OpSeniorWithdraw 300.0 seniorHoldings)
+    , s w.junior1 "x09" (OpFirstLossRedeem tenth (map fst flHoldings))
+    , s w.anyone "h10" OpSettle
+    , s w.anyone "h11" OpPayLicence
+    , s w.senior1 "h12" OpSettle ]
+
+-- ---------------------------------------------------------------------------------------
+-- T-BATCH
+-- ---------------------------------------------------------------------------------------
+
+-- | T-BATCH-01: twelve mixed items as ONE batch leave exactly the state of the same items
+-- as twelve single batches at the same batchTime (the "batch equals sequential" property
+-- of b.9.10). Two pools with identical history run side by side: pool A takes the batch,
+-- pool B the singles. Only the sequence number differs (by 11).
+t_batch_01_batchEqualsSequential : Script ()
+t_batch_01_batchEqualsSequential = script do
+  w <- setupLabs ""
+  let pa = poolIdOf "2028Q1-A"
+      pb = poolIdOf "2028Q1-B"
+  setupPoolIn w pa defaultParams
+  setupPoolIn w pb defaultParams
+  lentOn w pa
+  lentOn w pb
+  advance 86400
+  _ <- publish w 3.68 False
+  intentsA <- twelveIntents w pa
+  intentsB <- twelveIntents w pb
+  ra <- batchIn w pa Strict intentsA
+  rbs <- forA intentsB \c -> batchIn w pb Strict [c]
+  let outcomesB = concatMap (\r -> r.outcomes) rbs
+  assertEqual "twelve outcomes" 12 (length ra.outcomes)
+  assertEqual "outcomes (numbers)" (map outcomeNumbers outcomesB) (map outcomeNumbers ra.outcomes)
+  forA_ ra.outcomes \o -> case o of
+    Filled {} -> pure ()
+    Rejected {ref, rejection} -> abort ("T-BATCH-01 item " <> ref <> " rejected: " <> rejection.errorId)
+  va <- poolViewIn w pa
+  vb <- poolViewIn w pb
+  assertEqual "market" vb.market va.market
+  assertEqual "vault" vb.vault va.vault
+  assertEqual "treasury" vb.treasury va.treasury
+  assertEqual "lastBatchAt" vb.lastBatchAt va.lastBatchAt
+  assertEqual "only the sequence number differs" (va.batchSeq + 11) vb.batchSeq
+  Some (_, posA) <- positionOf w pa w.borrower1 "p1"
+  Some (_, posB) <- positionOf w pb w.borrower1 "p1"
+  assertEqual "position p1" (posB.borrowShares, posB.collateralHours, posB.feePaidUpTo)
+                            (posA.borrowShares, posA.collateralHours, posA.feePaidUpTo)
+  forA_ [w.senior1, w.senior2, w.junior1] \p -> forA_ [Senior, FirstLoss] \tr -> do
+    a <- sharesIn w pa p tr
+    b <- sharesIn w pb p tr
+    assertEqual ("shares of " <> shortName p <> " " <> show tr) b a
+
+-- | T-BATCH-02: items out of class order -> BatchOrderViolation, whatever the mode (the
+-- order is checked before any item runs); FIFO inside a class is enforced the same way.
+t_batch_02_outOfOrderIsRefused : Script ()
+t_batch_02_outOfOrderIsRefused = script do
+  w <- prelude Parity
+  let pid = defaultPoolId
+  repay <- submitIntent w w.borrower1 "c01" (OpRepay "p1" 100.0)
+  borrowI <- submitIntent w w.borrower1 "b02" (OpBorrow "p1" 100.0 100.0)
+  (_, itemRepay) <- intentItemIn w pid repay
+  (_, itemBorrow) <- intentItemIn w pid borrowI
+  -- a borrow (class 4) before a cure (class 0)
+  forA_ [Strict, Lenient] \mode -> do
+    args <- batchArgsIn w pid mode [itemBorrow, itemRepay]
+    expectLabsErrorMeta "BatchOrderViolation" [("index", "1")] (tryBatchArgs w pid args)
+  -- FIFO inside a class: the later deposit may not go first
+  advance 1
+  early <- submitIntent w w.senior1 "z-early" (OpSeniorDeposit 10.0)
+  advance 1
+  late <- submitIntent w w.senior2 "a-late" (OpSeniorDeposit 10.0)
+  (_, itemEarly) <- intentItemIn w pid early
+  (_, itemLate) <- intentItemIn w pid late
+  args <- batchArgsIn w pid Strict [itemRepay, itemLate, itemEarly]
+  expectLabsErrorMeta "BatchOrderViolation" [("index", "2")] (tryBatchArgs w pid args)
+  -- nothing moved; the right order goes through
+  assertTrue "intents untouched" =<< (and <$> mapA (intentActive w) [repay, borrowI, early, late])
+  r <- batch w Strict [late, borrowI, early, repay]
+  assertEqual "four fills" 4 (length r.outcomes)
+  assertEqual "ledger order" ["c01", "z-early", "a-late", "b02"] (map outcomeRef r.outcomes)
+
+-- | T-BATCH-03: a stale (or future) expectedSeq -> SeqMismatch; a replayed batch cannot
+-- apply twice.
+t_batch_03_staleSequenceIsRefused : Script ()
+t_batch_03_staleSequenceIsRefused = script do
+  w <- setupWorld Parity defaultParams
+  let pid = defaultPoolId
+  args <- batchArgsIn w pid Strict []
+  _ <- expectOk "first batch" (tryBatchArgs w pid args)
+  checkReserve w
+  -- the same arguments again: the ledger has moved on to seq 1
+  expectLabsErrorMeta "SeqMismatch" [("expected", "0"), ("actual", "1")] (tryBatchArgs w pid args)
+  expectLabsErrorMeta "SeqMismatch" [("expected", "2"), ("actual", "1")]
+    (tryBatchArgs w pid (args with expectedSeq = 2))
+  assertEqual "seq" 1 =<< seqNow w
+
+-- | T-BATCH-04: batchTime < lastBatchAt -> TimeRegression (even inside the 60 s window).
+-- The first batch carries two housekeeping items (settle, pay licence).
+t_batch_04_timeDoesNotRunBackwards : Script ()
+t_batch_04_timeDoesNotRunBackwards = script do
+  w <- prelude Parity
+  let pid = defaultPoolId
+  args <- batchArgsIn w pid Strict [ItemHousekeeping HkSettle, ItemHousekeeping HkPayLicence]
+  r <- expectOk "housekeeping batch" (tryBatchArgs w pid args)
+  assertEqual "housekeeping refs" ["hk:0", "hk:1"] (map outcomeRef r.outcomes)
+  checkReserve w
+  advance 10
+  now <- getTime
+  args2 <- batchArgsIn w pid Strict []
+  _ <- expectLabsError "TimeRegression" (tryBatchArgs w pid (args2 with batchTime = addRelTime now (seconds (-11))))
+  -- equal to lastBatchAt is fine
+  _ <- expectOk "same time" (tryBatchArgs w pid (args2 with batchTime = addRelTime now (seconds (-10))))
+  checkReserve w
+  pure ()
+
+-- | T-BATCH-05: batchTime must be whole seconds within [now - 59 s, now].
+t_batch_05_batchTimeIsNearLedgerTime : Script ()
+t_batch_05_batchTimeIsNearLedgerTime = script do
+  w <- setupWorld Parity defaultParams
+  let pid = defaultPoolId
+  advance 120
+  now <- getTime
+  args <- batchArgsIn w pid Strict []
+  expectLabsErrorMeta "LedgerTimeSkew" [("notFuture", "False")]
+    (tryBatchArgs w pid (args with batchTime = addRelTime now (seconds 1)))
+  expectLabsErrorMeta "LedgerTimeSkew" [("recent", "False")]
+    (tryBatchArgs w pid (args with batchTime = addRelTime now (seconds (-60))))
+  _ <- expectOk "now - 59 s" (tryBatchArgs w pid (args with batchTime = addRelTime now (seconds (-59))))
+  checkReserve w
+  args2 <- batchArgsIn w pid Strict []
+  expectLabsErrorMeta "LedgerTimeSkew" [("reason", "not whole seconds")]
+    (tryBatchArgs w pid (args2 with batchTime = addRelTime now (convertMicrosecondsToRelTime (-500000))))
+
+-- | T-BATCH-06: more than maxItems (100) items -> BatchTooLarge.
+t_batch_06_tooManyItems : Script ()
+t_batch_06_tooManyItems = script do
+  w <- setupWorld Parity defaultParams
+  let pid = defaultPoolId
+  args <- batchArgsIn w pid Strict (replicate 101 (ItemHousekeeping HkSettle))
+  expectLabsErrorMeta "BatchTooLarge" [("items", "101"), ("max", "100")] (tryBatchArgs w pid args)
+  assertEqual "seq" 0 =<< seqNow w
+
+-- | T-BATCH-07: Strict — one failing item aborts the whole batch; the ledger is unchanged
+-- (same sequence number, both intents still pending, the depositor's cash still locked).
+t_batch_07_strictAbortsTheBatch : Script ()
+t_batch_07_strictAbortsTheBatch = script do
+  w <- prelude Parity
+  seq0 <- seqNow w
+  view0 <- poolView w
+  locked0 <- lockedCashOf w w.senior1
+  dep <- submitIntent w w.senior1 "d01" (OpSeniorDeposit 100.0)
+  big <- submitIntent w w.borrower1 "b02" (OpBorrow "p1" 5000.0 100.0)
+  assertEqual "deposit locked" (locked0 + 100.0) =<< lockedCashOf w w.senior1
+  _ <- expectLabsError "InsufficientCollateral" (tryBatchIn w defaultPoolId Strict [dep, big])
+  assertEqual "seq unchanged" seq0 =<< seqNow w
+  assertEqual "books unchanged" view0 =<< poolView w
+  assertTrue "both intents pending" =<< (and <$> mapA (intentActive w) [dep, big])
+  assertEqual "still locked" (locked0 + 100.0) =<< lockedCashOf w w.senior1
+
+-- | T-BATCH-08: Lenient — the failing item is rejected (`PoolIntent_Reject`: its
+-- allocation is cancelled, the sender's cash unlocked), the others are filled, and the
+-- outcome lists the rejection.
+t_batch_08_lenientRejectsOneItem : Script ()
+t_batch_08_lenientRejectsOneItem = script do
+  w <- prelude Parity
+  cash2 <- cashOf w w.senior2
+  ok <- submitIntent w w.senior1 "d01" (OpSeniorDeposit 100.0)
+  bad <- submitIntent w w.senior2 "d02" (OpSeniorDeposit 1000.0)
+  assertEqual "senior2 locked" 1000.0 =<< lockedCashOf w w.senior2
+  -- compliance freezes senior2 after the intent was accepted
+  _ <- expectOk "freeze" (tryFreeze w w.senior2)
+  shares1 <- sharesIn w defaultPoolId w.senior1 Senior
+  r <- batch w Lenient [ok, bad]
+  case r.outcomes of
+    [o1, o2] -> do
+      assertEqual "first ref" "d01" (outcomeRef o1)
+      _ <- filledOf o1
+      assertEqual "second ref" "d02" (outcomeRef o2)
+      expectRejected "NotEligible" o2
+    os -> abort ("expected two outcomes, got " <> show (length os))
+  assertTrue "rejected intent archived" . not =<< intentActive w bad
+  assertEqual "senior2 unlocked" 0.0 =<< lockedCashOf w w.senior2
+  assertEqual "senior2 cash back" cash2 =<< cashOf w w.senior2
+  shares1' <- sharesIn w defaultPoolId w.senior1 Senior
+  assertTrue "senior1 got shares" (shares1' > shares1)
+  assertEqual "senior2 got none" 0.0 =<< sharesIn w defaultPoolId w.senior2 Senior
+
+-- | T-BATCH-09: an intent whose deadline is before batchTime is soft-rejected
+-- (IntentExpired) and its cash unlocked; deadline == batchTime is still in time.
+t_batch_09_expiredIntentIsSoft : Script ()
+t_batch_09_expiredIntentIsSoft = script do
+  w <- prelude Parity
+  let pid = defaultPoolId
+  now <- getTime
+  spec <- intentSpec w pid w.senior2 "d01" (OpSeniorDeposit 1.0)
+  late <- expectOk "late intent" (tryIntent w spec with deadline = addRelTime now (seconds 1))
+  ok <- submitIntent w w.senior1 "d02" (OpSeniorDeposit 1.0)
+  advance 2
+  r <- batch w Lenient [late, ok]
+  case r.outcomes of
+    [o1, o2] -> do
+      expectRejected "IntentExpired" o1
+      _ <- filledOf o2
+      pure ()
+    os -> abort ("expected two outcomes, got " <> show (length os))
+  assertEqual "late cash unlocked" 0.0 =<< lockedCashOf w w.senior2
+  -- deadline exactly at batchTime
+  now2 <- getTime
+  spec2 <- intentSpec w pid w.senior2 "d03" (OpSeniorDeposit 1.0)
+  onTime <- expectOk "on-time intent" (tryIntent w spec2 with deadline = addRelTime now2 (seconds 1))
+  advance 1
+  r2 <- batch w Strict [onTime]
+  case r2.outcomes of
+    [o] -> do
+      _ <- filledOf o
+      pure ()
+    _ -> abort "expected one outcome"
+
+-- | T-BATCH-10: at most maxPerRequester (5) items per requester and batch; the sixth is
+-- soft-rejected with IntentQuotaExceeded (its cash unlocked).
+t_batch_10_perRequesterQuota : Script ()
+t_batch_10_perRequesterQuota = script do
+  w <- prelude Parity
+  cids <- forA [1 .. 6] \(i : Int) -> submitIntent w w.senior1 ("q" <> show i) (OpSeniorDeposit 1.0)
+  assertEqual "six locked" 6.0 =<< lockedCashOf w w.senior1
+  r <- batch w Lenient cids
+  assertEqual "six outcomes" 6 (length r.outcomes)
+  forA_ (take 5 r.outcomes) \o -> do
+    _ <- filledOf o
+    pure ()
+  case drop 5 r.outcomes of
+    [o6] -> do
+      assertEqual "sixth ref" "q6" (outcomeRef o6)
+      rej <- rejectionOf o6
+      assertEqual "quota" (labsId "IntentQuotaExceeded") (labsId rej.errorId)
+      assertTrue "meta max" (("max", "5") `elem` rej.meta)
+    _ -> abort "expected a sixth outcome"
+  assertEqual "nothing locked" 0.0 =<< lockedCashOf w w.senior1
+
+-- | T-BATCH-11: after `RotateBatcher` the old batcher can no longer apply (authorization
+-- failure); after `SetBatcherActive False` the delegation refuses (DelegationInactive).
+t_batch_11_batcherRotationAndPause : Script ()
+t_batch_11_batcherRotationAndPause = script do
+  w <- setupWorld Parity defaultParams
+  let pid = defaultPoolId
+  (d0, _) <- delegationOf w pid
+  _ <- opsVote w RotateBatcher with delegationCid = d0; newBatcher = w.desk
+  args <- batchArgsIn w pid Strict []
+  expectAuthorizationFailure "old batcher" (tryBatchArgsAs w pid w.batcher args)
+  _ <- expectOk "new batcher" (tryBatchArgsAs w pid w.desk args)
+  checkReserve w
+  (d1, _) <- delegationOf w pid
+  _ <- opsVote w SetBatcherActive with delegationCid = d1; active = False
+  args2 <- batchArgsIn w pid Strict []
+  _ <- expectLabsError "DelegationInactive" (tryBatchArgsAs w pid w.desk args2)
+  assertEqual "seq" 1 =<< seqNow w
+
+-- | T-BATCH-12: a repay (class 0) and a borrow (class 4) on the same position in one
+-- batch thread ONE position state: the `LoanPosition` is written once (version + 1) and
+-- the debt ends about where it started.
+t_batch_12_onePositionTwiceInOneBatch : Script ()
+t_batch_12_onePositionTwiceInOneBatch = script do
+  w <- prelude Parity
+  Some (_, p0) <- positionOf w defaultPoolId w.borrower1 "p1"
+  repay <- submitIntent w w.borrower1 "c01" (OpRepay "p1" 100.0)
+  borrowI <- submitIntent w w.borrower1 "b02" (OpBorrow "p1" 100.0 100.0)
+  r <- batch w Strict [borrowI, repay]
+  assertEqual "two fills" ["c01", "b02"] (map outcomeRef r.outcomes)
+  positions <- queryFilter @LoanPosition w.ops (\p -> p.poolId == defaultPoolId && p.borrower == w.borrower1)
+  case positions of
+    [(_, p1)] -> do
+      assertEqual "written once" (p0.version + 1) p1.version
+      assertAtoms "debt back to about the same" p0.borrowShares p1.borrowShares 1000000.0
+    ps -> abort ("expected one position, found " <> show (length ps))
+
+-- | T-BATCH-13: the allocation must match the op at submit: another amount or another
+-- receiver -> AllocationMismatch (nothing is created).
+t_batch_13_allocationMustMatch : Script ()
+t_batch_13_allocationMustMatch = script do
+  w <- setupWorld Parity defaultParams
+  spec <- intentSpec w defaultPoolId w.senior1 "d01" (OpSeniorDeposit 100.0)
+  expectLabsErrorMeta "AllocationMismatch" [("reason", "amount"), ("allocated", "99.0"), ("expected", "100.0")]
+    (tryIntent w spec with allocAmount = Some 99.0)
+  expectLabsErrorMeta "AllocationMismatch" [("reason", "receiver")]
+    (tryIntent w spec with allocReceiver = w.treasury)
+  expectLabsErrorMeta "AllocationMismatch" [("reason", "missingAllocation")]
+    (tryIntent w spec with allocAmount = None)
+  intents <- queryFilter @PoolIntent w.ops (\i -> i.poolId == defaultPoolId)
+  assertEqual "no intent" 0 (length intents)
+
+-- | T-BATCH-14: slippage caps. A 1,000 borrow pays a 5.00 fee: maxFee 4.99 ->
+-- SlippageExceeded. A liquidation whose maxRepay is below what it would repay ->
+-- SlippageExceeded.
+t_batch_14_slippage : Script ()
+t_batch_14_slippage = script do
+  w <- setupWorld Parity defaultParams
+  let pid = defaultPoolId
+  fLendOn w pid
+  capped <- submitIntent w w.borrower1 "b01" (OpBorrow "p1" 1000.0 4.99)
+  expectLabsErrorMeta "SlippageExceeded" [("fee", "5000000"), ("maxFee", "4990000")]
+    (tryBatchIn w pid Strict [capped])
+  fill <- single w w.borrower1 (OpBorrow "p1" 1000.0 5.0)
+  assertAtoms "fee 5.00" 5000000.0 fill.fee 0.0
+  -- an emergency print makes p1 liquidatable; a 1.00 cap cannot cover 100 hours
+  advance 1
+  _ <- publish w 1.472 True
+  liq <- submitIntent w w.liquidator1 "l01" (OpLiquidate w.borrower1 "p1" 100.0 1.0)
+  _ <- expectLabsError "SlippageExceeded" (tryBatchIn w pid Strict [liq])
+  pure ()
+
+-- ---------------------------------------------------------------------------------------
+-- Additional (not a c.2 id): the escape lane
+-- ---------------------------------------------------------------------------------------
+
+-- | A smoke test of the escape lane (the T-ESC suite comes with a later stage). While the
+-- batcher is live the lane is closed (EscapeNotOpen); a deposit is never an escape. Once
+-- escapeGrace (2 d) has passed without a batch, senior1 applies its own withdrawal as
+-- controller of `PoolLedger_Escape`, with the pool's contracts attached by explicit
+-- disclosure, and is paid.
+t_batch_90_escapeLaneSmoke : Script ()
+t_batch_90_escapeLaneSmoke = script do
+  w <- setupWorld Parity defaultParams
+  _ <- single w w.senior1 (OpSeniorDeposit 1000.0)
+  hs <- map fst <$> holdingsIn w defaultPoolId w.senior1 Senior
+  early <- submitIntent w w.senior1 "e01" (OpSeniorWithdraw 100.0 hs)
+  expectLabsErrorMeta "EscapeNotOpen" [("reason", "batcherLive")] (tryEscape w w.senior1 early)
+  -- the requester may always withdraw an unfilled intent
+  submit w.senior1 do exerciseCmd early PoolIntent_Cancel
+  -- no batch for 2 d + 1 s: the lane opens (an intent lives at most 1 d, so the
+  -- requester submits a fresh one now)
+  advance (2 * 86400 + 1)
+  depositI <- submitIntent w w.senior1 "e02" (OpSeniorDeposit 1.0)
+  expectLabsErrorMeta "EscapeNotOpen" [("reason", "notRiskReducing")] (tryEscape w w.senior1 depositI)
+  withdrawI <- submitIntent w w.senior1 "e03" (OpSeniorWithdraw 100.0 hs)
+  cash0 <- cashOf w w.senior1
+  seq0 <- seqNow w
+  r <- expectOk "escape" (tryEscape w w.senior1 withdrawI)
+  case r.outcomes of
+    [o] -> do
+      _ <- filledOf o
+      pure ()
+    _ -> abort "expected one outcome"
+  assertEqual "seq + 1" (seq0 + 1) =<< seqNow w
+  assertEqual "paid 100" (cash0 + 100.0) =<< cashOf w w.senior1
+  checkReserve w

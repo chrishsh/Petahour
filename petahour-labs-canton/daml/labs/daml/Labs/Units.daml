@@ -1,0 +1,107 @@
+-- | Unit conversions between on-ledger values and atoms (BUILD_SPEC b.4 and section 0.6).
+--
+-- Every quantity has ONE on-ledger type (what users and the JSON API see) and ONE integer
+-- atom form (what the kernel computes on):
+--
+-- | Quantity                       | On-ledger type | Atom unit                       |
+-- |--------------------------------|----------------|---------------------------------|
+-- | USD / USDCx amount             | Decimal (10dp) | 1e-6 USD, on a 6-dp grid        |
+-- | senior / first-loss shares     | Numeric 12     | 1e-12 share                     |
+-- | GPU-hours (receipts, collateral)| Numeric 18    | 1e-18 GPU-hour                  |
+-- | TCPI answer (USD per GPU-hour) | Numeric 8      | 1e-8 USD                        |
+-- | WAD rates, LLTV, incentive     | Numeric 18     | 1e-18                           |
+--
+-- Daml facts used here (DA.Numeric):
+--   * `shift @n2 x` moves the decimal point by n1 - n2 places: exact, never rounds;
+--     `shift @0 (1.5 : Numeric 8) == 150000000.0`.
+--   * `cast @n2 x` changes the scale and FAILS if precision would be lost;
+--   * `castAndRound @n2 x` rounds half-even to the new scale.
+module Labs.Units
+  ( onGrid6
+  , usdToAtoms
+  , atomsToUsd
+  , sharesToAtoms
+  , atomsToShares
+  , hoursToAtoms
+  , atomsToHours
+  , wadToAtoms
+  , atomsToWad
+  , answerToAtoms
+  , atomsToAnswer
+  , roundUsdDown
+  , roundUsdUp
+  , viewAmount18
+  , viewAmount12
+  ) where
+
+import DA.Numeric (cast, castAndRound, shift)
+import Labs.Errors
+import Labs.Math
+
+-- | True when a Decimal has at most 6 decimals (the USDCx grid).
+onGrid6 : Decimal -> Bool
+onGrid6 x = cast @10 (castAndRound @6 x) == x
+
+-- | USD amount to 1e-6 atoms; `labs/OffGrid` for more than 6 decimals.
+-- `usdToAtoms 1.5 == 1500000.0`.
+usdToAtoms : Decimal -> Atom
+usdToAtoms x =
+  if not (onGrid6 x) then labsFail "OffGrid" invalidArgument [("amount", show x)]
+  else shift @0 (cast @6 x)
+
+-- | 1e-6 atoms to a USD Decimal (exact for every amount below 10^22 USD).
+atomsToUsd : Atom -> Decimal
+atomsToUsd a = cast @10 (shift @6 a)
+
+-- | Share amount (12 dp) to 1e-12 atoms. Exact.
+sharesToAtoms : Numeric 12 -> Atom
+sharesToAtoms = shift @0
+
+-- | 1e-12 atoms to shares. Exact.
+atomsToShares : Atom -> Numeric 12
+atomsToShares = shift @12
+
+-- | GPU-hours (18 dp) to 1e-18 atoms (the GPUReceiptWrapper's 1e18 units per hour).
+hoursToAtoms : Numeric 18 -> Atom
+hoursToAtoms = shift @0
+
+-- | 1e-18 atoms to GPU-hours.
+atomsToHours : Atom -> Numeric 18
+atomsToHours = shift @18
+
+-- | WAD value (18 dp) to 1e-18 atoms: `wadToAtoms 0.625 == 625000000000000000.0`.
+wadToAtoms : Numeric 18 -> Atom
+wadToAtoms = shift @0
+
+-- | 1e-18 atoms to a WAD value.
+atomsToWad : Atom -> Numeric 18
+atomsToWad = shift @18
+
+-- | TCPI answer (8 dp) to 1e-8 atoms: `answerToAtoms 3.68 == 368000000.0`.
+answerToAtoms : Numeric 8 -> Atom
+answerToAtoms = shift @0
+
+-- | 1e-8 atoms to a TCPI answer.
+atomsToAnswer : Atom -> Numeric 8
+atomsToAnswer = shift @8
+
+-- | Round a non-negative Decimal DOWN to the 6-dp USD grid: floor(x * 1e10 / 1e4) atoms.
+roundUsdDown : Decimal -> Decimal
+roundUsdDown x = atomsToUsd (floorDiv (shift @0 x) 10000.0)
+
+-- | Round a non-negative Decimal UP to the 6-dp USD grid.
+roundUsdUp : Decimal -> Decimal
+roundUsdUp x = atomsToUsd (ceilDiv (shift @0 x) 10000.0)
+
+-- | Display-only conversion of 18-dp hours to a CIP-56 `HoldingView.amount` (Decimal):
+-- truncates the last 8 digits towards zero. Never used in arithmetic (BUILD_SPEC c.1.3).
+viewAmount18 : Numeric 18 -> Decimal
+viewAmount18 x = shift @10 (truncTowardZero (shift @0 x) 100000000.0)
+
+-- | Display-only conversion of 12-dp shares to a Decimal (truncates 2 digits).
+viewAmount12 : Numeric 12 -> Decimal
+viewAmount12 x = shift @10 (truncTowardZero (shift @0 x) 100.0)
+
+-- | Integer division of atoms truncated toward zero (sign-aware floorDiv).
+truncTowardZero : Atom -> Atom -> Atom
+truncTowardZero a c = if a < 0.0 then negate (floorDiv (negate a) c) else floorDiv a c

@@ -1,0 +1,162 @@
+-- | Tranche shares as CIP-56-shaped holdings (BUILD_SPEC b.9.8).
+--
+-- On Ethereum a lender's senior vault shares are an ERC-20 balance inside the vault
+-- contract (`balanceOf[lender]`), and first-loss shares a balance inside the tranche.
+-- On Canton a balance is a CONTRACT owned by the holder:
+--
+--   * `TrancheHolding` = "owner holds `shares` of the senior (or first-loss) tranche of
+--     pool `poolId`". Signed by labs-ops (the registry of these shares) and the owner, so
+--     neither can mint or destroy shares alone.
+--   * It implements the CIP-56 `Holding` interface (Labs.Iface.Holding), so any CIP-56
+--     wallet lists it like a token: instrument "PHL-<sku>-<bucket>-SR" / "-JR". The
+--     interface amount is display-only (truncated, BUILD_SPEC c.1 rule 3).
+--   * A deposit MINTS a holding, a withdrawal BURNS the listed holdings and re-mints the
+--     change (inside `PoolIntent_Fill`, which has both authorities).
+--   * First-loss shares carry a `generation`. `OpClearWorthless` bumps the pool's
+--     generation instead of walking a holder list (Solidity `clearWorthless`); holdings
+--     of an older generation are worth nothing and are swept by `HkBurnStale`.
+--   * Transfers are restricted (Solidity: shares move only between allow-listed
+--     members): the receiver must accept with a valid Labs credential and must not be
+--     frozen (`HoldingOffer_Accept`, T-LEND-16). The offer holds the shares in escrow, as
+--     `Receipt_OfferTransfer` does for receipts (E1.2 deviation D-3).
+--
+-- Deviation (same reason as E1.2 D-2): `compliance` is a field of the holding, pinned by
+-- the pool when it mints, so that an offer's acceptance checks the credential against
+-- the RIGHT compliance party (a self-signed credential is refused).
+module Labs.Pool.Holding
+  ( TrancheHolding(..)
+  , Holding_Split(..)
+  , Holding_Merge(..)
+  , Holding_OfferTransfer(..)
+  , TrancheHolding_Burn(..)
+  , TrancheHolding_BurnStale(..)
+  , HoldingTransferOffer(..)
+  , HoldingOffer_Accept(..)
+  , HoldingOffer_Withdraw(..)
+  , trancheSuffix
+  , trancheInstrumentId
+  ) where
+
+import DA.Action (foldlA)
+
+import Labs.Errors
+import Labs.Iface.Holding
+import Labs.Iface.Types
+import Labs.Membership (FreezeList, LabsMember, requireEligibleNow)
+import Labs.Types
+import Labs.Units (viewAmount12)
+
+-- | "-SR" for senior shares, "-JR" for first-loss (junior) shares.
+trancheSuffix : Tranche -> Text
+trancheSuffix Senior = "-SR"
+trancheSuffix FirstLoss = "-JR"
+
+-- | The CIP-56 instrument id of a tranche: "PHL-B200-2028Q1-SR" at labs-ops.
+trancheInstrumentId : Party -> PoolId -> Tranche -> InstrumentId
+trancheInstrumentId ops poolId tranche =
+  InstrumentId with admin = ops; id = "PHL-" <> poolId.sku <> "-" <> poolId.bucket <> trancheSuffix tranche
+
+-- | `shares` (12 dp) of one tranche of one pool, owned by `owner`.
+template TrancheHolding
+  with
+    ops : Party
+    owner : Party
+    poolId : PoolId
+    tranche : Tranche
+    shares : Numeric 12
+    generation : Int              -- ^ first-loss generation; always 0 for senior shares
+    compliance : Party            -- ^ whose credentials a transferee needs (pinned by the pool)
+  where
+    signatory ops, owner
+    ensure shares > 0.0 && generation >= 0 && (tranche == FirstLoss || generation == 0)
+
+    interface instance Holding for TrancheHolding where
+      view = HoldingView with
+        owner
+        instrumentId = trancheInstrumentId ops poolId tranche
+        amount = viewAmount12 shares
+        lock = None
+        meta = metadataFromList [("generation", show generation)]
+
+    -- | Split off `part` shares; returns (the part, the rest).
+    choice Holding_Split : (ContractId TrancheHolding, ContractId TrancheHolding)
+      with
+        part : Numeric 12
+      controller owner
+      do
+        labsRequire (part > 0.0) "ZeroAmount" invalidArgument [("part", show part)]
+        labsRequire (part < shares) "InsufficientShares" failedPrecondition
+          [("shares", show part), ("balance", show shares)]
+        a <- create this with shares = part
+        b <- create this with shares = shares - part
+        pure (a, b)
+
+    -- | Merge other holdings of the same owner, pool, tranche and generation into one.
+    choice Holding_Merge : ContractId TrancheHolding
+      with
+        others : [ContractId TrancheHolding]
+      controller owner
+      do
+        total <- foldlA
+          (\acc cid -> do
+              h <- fetch cid
+              labsRequire (h.ops == ops && h.owner == owner && h.poolId == poolId && h.tranche == tranche
+                           && h.generation == generation && h.compliance == compliance)
+                "CashInputMismatch" failedPrecondition [("reason", "notMergeable")]
+              archive cid
+              pure (acc + h.shares))
+          shares others
+        create this with shares = total
+
+    -- | Offer the shares to `newOwner` (escrow: this holding is archived into the offer).
+    choice Holding_OfferTransfer : ContractId HoldingTransferOffer
+      with
+        newOwner : Party
+      controller owner
+      do
+        create HoldingTransferOffer with holding = this; holdingCid = self; newOwner
+
+    -- | Burn (both authorities). Only `PoolIntent_Fill` has them, so a burn happens only
+    -- inside a pool withdrawal or redemption that the kernel accepted.
+    choice TrancheHolding_Burn : ()
+      controller ops, owner
+      do pure ()
+
+    -- | Sweep a first-loss holding of a cleared (older) generation; labs-ops alone, since
+    -- the shares are provably worthless (`HkBurnStale`).
+    choice TrancheHolding_BurnStale : ()
+      with
+        currentGeneration : Int
+      controller ops
+      do
+        labsRequire (tranche == FirstLoss && generation < currentGeneration) "GenerationStale" failedPrecondition
+          [("reason", "notStale"), ("generation", show generation), ("current", show currentGeneration)]
+
+-- | Shares in escrow, offered to `newOwner`.
+template HoldingTransferOffer
+  with
+    holding : TrancheHolding
+    holdingCid : ContractId TrancheHolding    -- ^ the archived original (audit trail)
+    newOwner : Party
+  where
+    signatory holding.ops, holding.owner
+    observer newOwner
+
+    -- | Accept: the new owner must be an eligible Labs member now (credential of the
+    -- pinned compliance party, not expired at ledger time, not frozen), else
+    -- labs/NotEligible. The freeze list comes by explicit disclosure.
+    choice HoldingOffer_Accept : ContractId TrancheHolding
+      with
+        credentialCid : ContractId LabsMember
+        freezeCid : ContractId FreezeList
+      controller newOwner
+      do
+        requireEligibleNow holding.ops holding.compliance newOwner credentialCid freezeCid
+        create holding with owner = newOwner
+
+    -- | Withdraw the offer: the shares go back to the old owner.
+    choice HoldingOffer_Withdraw : ()
+      controller holding.owner
+      do
+        _ <- create holding
+        pure ()

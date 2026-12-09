@@ -1,0 +1,948 @@
+-- | The pool kernel: views, mutators and operations as PURE functions
+-- (BUILD_SPEC b.9.4, b.9.5, b.9.6). The exact port of the Solidity PoC's
+-- `IsolatedLendingMarket`, `ComputeCreditVault` + `FirstLossTranche` and `LabsTreasury`.
+--
+-- Why pure? On Ethereum each call mutates storage in place. On Canton a pool batch is ONE
+-- transaction that archives the pool's ledger contract and creates its successor. The
+-- arithmetic in between needs no ledger at all, so it lives here as ordinary functions:
+--
+--   * views (`waterfall`, `debtOf`, `toAssets`, ...) mirror the Solidity `view` functions
+--     and never change anything;
+--   * mutators (`accrue`, `settle`, `marketSupply`, ...) return a new state;
+--   * operations (`applyOp` / `step`) run one user request and return either the new
+--     state, the borrower position and a `FillPlan` (what the ledger must do: pull cash,
+--     mint or burn shares, release receipts), or a `Rejection`.
+--
+-- The ledger layer (a later stage: `Labs.Pool.Ledger`, `Labs.Pool.Batch`) only gathers
+-- inputs (holdings, receipts, the quote, eligibility), calls `step`, and performs the plan.
+-- The same functions are mirrored line by line by the Python twin
+-- (offchain/petahour_canton/reference/pool.py), so the two can be compared atom for atom.
+--
+-- Rules that make it an exact port:
+--   * Everything is computed on integer atoms with `Labs.Math` (floor / ceil exactly as
+--     OpenZeppelin `Math.mulDiv`), never on Decimals.
+--   * Rounding (BUILD_SPEC 0.7): floor whenever a user is credited (shares minted,
+--     assets paid, maxBorrow, interest, fee), ceil whenever a user is debited (shares
+--     burned on withdraw, borrow shares, debt, the liquidation repaid amount).
+--   * Error precedence equals the Solidity modifier and body order; every Solidity revert
+--     becomes `Left (Rejection "labs/<Name>" meta)`.
+--   * Interest accrues lazily, exactly where the Solidity market calls `_accrue()`
+--     (supply, withdraw, withdrawCollateral, borrow, repay, liquidate) and nowhere else:
+--     posting collateral and settling the vault do NOT accrue the market.
+--   * A rejected item leaves no trace: the caller simply keeps the old state (the Canton
+--     analogue of an EVM revert rolling back storage).
+--
+-- Kernel failures (`labs/MathOverflow`, `labs/MathDomain`) and time running backwards
+-- (`labs/TimeRegression`) are not rejections: they abort the evaluation, i.e. the whole
+-- transaction (Daml 3 has no catch for `failWithStatus` inside a transaction).
+module Labs.Pool.Logic
+  ( -- * Views (b.9.4)
+    dt
+  , interest
+  , viewSA
+  , viewBA
+  , loanSecondsView
+  , vaultSupplyAssets
+  , debtOf
+  , valuedCollateral
+  , oracleValue
+  , maxBorrow
+  , healthy
+  , hurdle
+  , waterfall
+  , feeShares
+  , toShares
+  , toAssets
+  , flToShares
+  , flToAssets
+  , licenceAccrued
+  , licenceDue
+    -- ** convenience views (ERC-4626 `convertToAssets` of a balance, snapshot prices)
+  , seniorValueOf
+  , firstLossValueOf
+  , curatorValue
+  , seniorPriceWad
+  , flPriceWad
+  , utilisationBps
+    -- * Mutators (b.9.5)
+  , accrue
+  , settle
+  , marketSupply
+  , marketWithdraw
+  , raiseCash
+  , payLicence
+    -- * Operations (b.9.6)
+  , StepCtx(..)
+  , HoldingIn(..)
+  , ReceiptIn(..)
+  , PureOp(..)
+  , LotRelease(..)
+  , FillPlan(..)
+  , emptyPlan
+  , pureOpClass
+  , applyOp
+  , step
+  , invariantViolation
+  , hardErrorIds
+  , isHardRejection
+  , releaseLots
+  , appendLots
+  , atomText
+  ) where
+
+import DA.Action (when)
+import DA.Foldable (forA_)
+import DA.List (sortOn)
+import DA.Optional (fromOptional)
+import qualified DA.Text as T
+
+import Labs.Errors
+import Labs.Math
+import Labs.Oracle (Quote(..))
+import Labs.Pool.Config
+import Labs.Pool.State
+import Labs.Receipts (PledgedLot(..), PledgedReceipt, splitId)
+import Labs.Time (secondsBetween, toSeconds)
+import Labs.Types
+import Labs.Units (atomsToHours, hoursToAtoms)
+
+-- =======================================================================================
+-- Views (b.9.4). Pure; they mirror the Solidity `view` functions.
+-- =======================================================================================
+
+-- | Whole seconds from `t0` to `t` as an atom (`block.timestamp - t0`).
+-- Time running backwards aborts with `labs/TimeRegression`.
+dt : Time -> Time -> Atom
+dt t0 t = intToAtom (secondsBetween t0 t)
+
+-- | Simple interest owed since the market's last accrual (Solidity `_accrued`):
+-- floor(tBA x apr x dt / (WAD x YEAR)). One number for both sides of the market: what
+-- borrowers owe more is exactly what suppliers earn more.
+interest : PoolParams -> MarketState -> Time -> Atom
+interest p m t = mulDivFloor m.tBA (mulA p.aprWad (dt m.lastAccrual t)) (wadAtoms * yearSeconds)
+
+-- | Total supply assets including unaccrued interest.
+viewSA : PoolParams -> MarketState -> Time -> Atom
+viewSA p m t = m.tSA + interest p m t
+
+-- | Total borrow assets including unaccrued interest.
+viewBA : PoolParams -> MarketState -> Time -> Atom
+viewBA p m t = m.tBA + interest p m t
+
+-- | Loan balance x seconds since launch, up to `t` (Solidity `loanSeconds()`); the base
+-- of Petahour's 0.10% data licence.
+loanSecondsView : MarketState -> Time -> Atom
+loanSecondsView m t = m.loanSeconds + mulA m.tBA (dt m.lastAccrual t)
+
+-- | The vault's market position in assets (`market.supplyAssetsOf(vault)`). The vault
+-- owns all `tSS` shares (merged ledger); Morpho's virtual shares/assets still apply.
+vaultSupplyAssets : PoolParams -> MarketState -> Time -> Atom
+vaultSupplyAssets p m t = mulDivFloor m.tSS (viewSA p m t + vaAtoms) (m.tSS + vsAtoms)
+
+-- | A position's debt, rounded UP (the borrower is debited).
+debtOf : PoolParams -> MarketState -> PositionState -> Time -> Atom
+debtOf p m pos t = mulDivCeil pos.borrowShares (viewBA p m t + vaAtoms) (m.tBS + vsAtoms)
+
+-- | Collateral that counts for borrowing. Parity: everything posted, expired receipts
+-- included (Solidity edge 3). Hardened H1: only lots whose expiry is after `t`.
+valuedCollateral : PoolParams -> PositionState -> Time -> Atom
+valuedCollateral p pos t = case p.mode of
+  Parity -> pos.collateral
+  Hardened -> sum [ hoursToAtoms l.hours | (_, l) <- pos.lots, l.expiry > t ]
+
+-- | Loan atoms that `hourAtoms` of collateral are worth at `price36`:
+-- hourAtoms x price36 / 10^36, in direction `r` (via `mulDivReduced`, deviation D-1).
+oracleValue : Rounding -> Atom -> Atom -> Atom
+oracleValue r hourAtoms price36 = mulDivReduced r hourAtoms price36 oracleScale
+
+-- | The most a position may owe: floor(floor(collateral x price / 10^36) x LLTV / WAD).
+-- 1,000 GPU-hours at TCPI 3.68 -> 1,932,000,000 atoms = 1,932.00 USD (T-LEND-01).
+maxBorrow : PoolParams -> PositionState -> Quote -> Time -> Atom
+maxBorrow p pos q t =
+  mulDivFloor (oracleValue RoundDown (valuedCollateral p pos t) q.price36) p.lltvWad wadAtoms
+
+-- | Solidity `_isHealthy`: no debt is healthy WITHOUT consulting the price; otherwise the
+-- quote must be usable (a stale or missing price is the quote's rejection) and the debt
+-- at most `maxBorrow` (inclusive).
+healthy : PoolParams -> MarketState -> PositionState -> Either Rejection Quote -> Time -> Either Rejection Bool
+healthy p m pos quote t
+  | pos.borrowShares == 0.0 = Right True
+  | otherwise = do
+      q <- quote
+      pure (debtOf p m pos t <= maxBorrow p pos q t)
+
+-- | The senior share price the hurdle allows now: the stored index grown by the senior
+-- yield (simple within a period; compounding happens at each `settle`). With no senior
+-- shares outstanding the hurdle restarts at 1.0 (WAD).
+hurdle : PoolParams -> VaultState -> Time -> Atom
+hurdle p v t =
+  if v.seniorSupply == 0.0 then wadAtoms
+  else v.hurdleIndex
+         + mulDivFloor v.hurdleIndex (mulA (intToAtom p.seniorYieldBps) (dt v.lastSettled t)) (bpsAtoms * yearSeconds)
+
+-- | `ComputeCreditVault.waterfall()`, exactly. The single pool (idle cash plus the market
+-- position) is split on every read, in the financial model's order:
+--   1. new bad debt is absorbed by first-loss capital (up to the capital);
+--   2. the high-water mark drops by what first-loss absorbed (that loss left with it);
+--   3. the curator takes curatorFeeBps of the pool above the mark;
+--   4. seniors get at most their hurdle (plus the fee, which sits in senior shares);
+--      anything above is "excess" and belongs to first-loss;
+--   5. first-loss = remaining capital + excess; senior = the rest.
+-- A first-loss tranche with no shares outstanding has no claim (capital counts as 0).
+waterfall : PoolParams -> PoolState -> Time -> Waterfall
+waterfall p s t =
+  let m = s.market
+      v = s.vault
+      pool = v.idle + vaultSupplyAssets p m t
+      capital0 = if v.flSupply == 0.0 then 0.0 else v.firstLossCapital
+      newLoss = m.badDebtTotal - v.badDebtBooked
+      absorbed = min' newLoss capital0
+      capital = capital0 - absorbed
+      mark = subFloor0 v.highWater absorbed
+      fee = if pool > mark then mulDivFloor (pool - mark) (intToAtom p.curatorFeeBps) bpsAtoms else 0.0
+      beforeExcess = subFloor0 pool capital
+      excess =
+        if capital /= 0.0
+          then
+            let cap = mulDivFloor (v.seniorSupply + offAtoms) (hurdle p v t) (wadAtoms * offAtoms) - 1.0 + fee
+            in if beforeExcess > cap then beforeExcess - cap else 0.0
+          else 0.0
+  in Waterfall with
+       pool
+       absorbed
+       mark
+       fee
+       excess
+       firstLoss = capital + excess
+       senior = beforeExcess - excess
+
+-- | Senior shares the curator's fee is worth at the current split (minted at `settle`).
+-- Quoted prices already include them, so the fee is never a surprise to a redeemer.
+feeShares : Waterfall -> VaultState -> Atom
+feeShares w v =
+  if w.fee == 0.0 then 0.0
+  else mulDivFloor w.fee (v.seniorSupply + offAtoms) (subFloor0 w.senior w.fee + 1.0)
+
+-- | Senior ERC-4626 `_convertToShares` (pending fee shares and the 10^6 offset included).
+toShares : Atom -> Waterfall -> VaultState -> Rounding -> Atom
+toShares a w v r = mulDiv r a (v.seniorSupply + feeShares w v + offAtoms) (w.senior + 1.0)
+
+-- | Senior ERC-4626 `_convertToAssets`.
+toAssets : Atom -> Waterfall -> VaultState -> Rounding -> Atom
+toAssets sh w v r = mulDiv r sh (w.senior + 1.0) (v.seniorSupply + feeShares w v + offAtoms)
+
+-- | First-loss tranche `_convertToShares` (OpenZeppelin default with offset 6).
+flToShares : Atom -> Waterfall -> VaultState -> Rounding -> Atom
+flToShares a w v r = mulDiv r a (v.flSupply + offAtoms) (w.firstLoss + 1.0)
+
+-- | First-loss tranche `_convertToAssets`.
+flToAssets : Atom -> Waterfall -> VaultState -> Rounding -> Atom
+flToAssets sh w v r = mulDiv r sh (w.firstLoss + 1.0) (v.flSupply + offAtoms)
+
+-- | Licence accrued since launch: floor(loanSeconds x licenceBps / (BPS x YEAR)).
+licenceAccrued : PoolParams -> MarketState -> Time -> Atom
+licenceAccrued p m t = mulDivFloor (loanSecondsView m t) (intToAtom p.licenceBps) (bpsAtoms * yearSeconds)
+
+-- | Licence accrued and not yet paid (never negative).
+licenceDue : PoolParams -> MarketState -> TreasuryState -> Time -> Atom
+licenceDue p m tr t = subFloor0 (licenceAccrued p m t) tr.licencePaid
+
+-- | What `shares` senior share atoms redeem for now (floor), fee already deducted.
+seniorValueOf : PoolParams -> PoolState -> Time -> Atom -> Atom
+seniorValueOf p s t shares = toAssets shares (waterfall p s t) s.vault RoundDown
+
+-- | What `shares` first-loss share atoms of the current generation redeem for now.
+firstLossValueOf : PoolParams -> PoolState -> Time -> Atom -> Atom
+firstLossValueOf p s t shares = flToAssets shares (waterfall p s t) s.vault RoundDown
+
+-- | Value of the curator fee shares held in the treasury book.
+curatorValue : PoolParams -> PoolState -> Time -> Atom
+curatorValue p s t = seniorValueOf p s t s.vault.curatorFeeShares
+
+-- | Price of one senior share in WAD: toAssets(10^12, Floor) x 10^6 (b.9.11).
+seniorPriceWad : PoolParams -> PoolState -> Time -> Atom
+seniorPriceWad p s t = seniorValueOf p s t 1000000000000.0 * 1000000.0
+
+-- | Price of one first-loss share in WAD.
+flPriceWad : PoolParams -> PoolState -> Time -> Atom
+flPriceWad p s t = firstLossValueOf p s t 1000000000000.0 * 1000000.0
+
+-- | Market utilisation in bps (borrowed / supplied, floor; 0 for an empty market).
+utilisationBps : PoolParams -> MarketState -> Time -> Atom
+utilisationBps p m t =
+  let sa = viewSA p m t
+  in if sa == 0.0 then 0.0 else mulDivFloor (viewBA p m t) bpsAtoms sa
+
+-- =======================================================================================
+-- Mutators (b.9.5)
+-- =======================================================================================
+
+-- | Solidity `_accrue()`: book the interest and the loan-seconds up to `t`.
+accrue : PoolParams -> Time -> MarketState -> MarketState
+accrue p t m =
+  let i = interest p m t
+  in m with
+       loanSeconds = loanSecondsView m t
+       tSA = m.tSA + i
+       tBA = m.tBA + i
+       lastAccrual = t
+
+-- | `ComputeCreditVault._settle`: store what the waterfall already shows. It moves no
+-- value (T-FLY-30): it books new bad debt, stores the first-loss claim, moves the
+-- high-water mark, compounds the hurdle, and mints the curator's fee shares.
+-- Returns the new state and the waterfall it was computed from.
+settle : PoolParams -> Time -> PoolState -> (PoolState, Waterfall)
+settle p t s =
+  let m = s.market
+      v = s.vault
+      w = waterfall p s t
+      fs = feeShares w v
+      newDebt = m.badDebtTotal /= v.badDebtBooked
+      supply' = v.seniorSupply + fs
+      -- the hurdle is compounded with the OLD supply and the OLD lastSettled
+      index1 = hurdle p v t
+      -- nobody is left to receive the excess: the hurdle restarts at the current price
+      -- (computed on the post-mint supply), so seniors keep everything from here on
+      index2 =
+        if w.firstLoss == 0.0
+          then max' index1 (mulDivFloor (w.senior + 1.0) (wadAtoms * offAtoms) (supply' + offAtoms))
+          else index1
+      v' = v with
+             badDebtBooked = if newDebt then m.badDebtTotal else v.badDebtBooked
+             badDebtCovered = if newDebt then v.badDebtCovered + w.absorbed else v.badDebtCovered
+             firstLossCapital = w.firstLoss
+             highWater = if w.fee /= 0.0 then w.pool else w.mark
+             hurdleIndex = index2
+             lastSettled = t
+             seniorSupply = supply'
+             curatorFeeShares = v.curatorFeeShares + fs
+  in ((s with vault = v'), w)
+
+-- | The vault supplies `x` of its idle cash to the market (`market.supply`).
+marketSupply : PoolParams -> Atom -> Time -> PoolState -> Either Rejection PoolState
+marketSupply p x t s = do
+  rejectWhen (x == 0.0) "ZeroAmount" [("op", "marketSupply")]
+  rejectWhen (s.vault.idle < x) "InsufficientIdle" [("idle", atomText s.vault.idle), ("x", atomText x)]
+  let m0 = accrue p t s.market
+      sh = mulDivFloor x (m0.tSS + vsAtoms) (m0.tSA + vaAtoms)
+      m1 = m0 with tSS = m0.tSS + sh; tSA = m0.tSA + x; marketCash = m0.marketCash + x
+      v1 = s.vault with idle = s.vault.idle - x
+  pure (s with market = m1; vault = v1)
+
+-- | The vault takes `x` back from the market (`market.withdraw`): shares burned round UP;
+-- the market must keep enough unlent cash for its borrowers (InsufficientLiquidity).
+marketWithdraw : PoolParams -> Atom -> Time -> PoolState -> Either Rejection PoolState
+marketWithdraw p x t s = do
+  rejectWhen (x == 0.0) "ZeroAmount" [("op", "marketWithdraw")]
+  let m0 = accrue p t s.market
+      sh = mulDivCeil x (m0.tSS + vsAtoms) (m0.tSA + vaAtoms)
+  rejectWhen (sh > m0.tSS) "InsufficientSupplyShares" [("shares", atomText sh), ("held", atomText m0.tSS)]
+  rejectWhen (x > m0.tSA) "InsufficientLiquidity" [("assets", atomText x), ("supplied", atomText m0.tSA)]
+  let tSA' = m0.tSA - x
+  rejectWhen (m0.tBA > tSA') "InsufficientLiquidity" [("borrowed", atomText m0.tBA), ("supplied", atomText tSA')]
+  rejectWhen (x > m0.marketCash) "NegativeState" [("field", "market.marketCash")]
+  let m1 = m0 with tSS = m0.tSS - sh; tSA = tSA'; marketCash = m0.marketCash - x
+      v1 = s.vault with idle = s.vault.idle + x
+  pure (s with market = m1; vault = v1)
+
+-- | `_raiseCash`: make sure the vault holds `a` idle, pulling the shortfall from the market.
+raiseCash : PoolParams -> Atom -> Time -> PoolState -> Either Rejection PoolState
+raiseCash p a t s =
+  if s.vault.idle < a then marketWithdraw p (a - s.vault.idle) t s else Right s
+
+-- | `LabsTreasury.payLicence`: pay Petahour what cash allows (anyone may trigger it).
+-- Returns the new state and the amount paid (0 is a no-op).
+payLicence : PoolParams -> Time -> PoolState -> (PoolState, Atom)
+payLicence p t s =
+  let tr = s.treasury
+      paid = min' (licenceDue p s.market tr t) tr.cash
+      tr' = tr with licencePaid = tr.licencePaid + paid; cash = tr.cash - paid
+  in if paid == 0.0 then (s, 0.0) else ((s with treasury = tr'), paid)
+
+-- =======================================================================================
+-- Operations (b.9.6)
+-- =======================================================================================
+
+-- | What the ledger layer knows about the item being run.
+data StepCtx = StepCtx with
+    params : PoolParams
+    now : Time                           -- ^ the batch time (whole seconds)
+    requester : Optional Party           -- ^ None for housekeeping items
+    requesterEligible : Bool             -- ^ valid Labs credential, not frozen (b.6)
+    requestedAt : Time                   -- ^ the intent's requestedAt (Hardened H2 notice)
+    quote : Either Rejection Quote       -- ^ `fetchQuote` result; consulted only when needed
+    curator : Party
+    treasury : Party
+  deriving (Eq, Show)
+
+-- | One listed `TrancheHolding` (the ledger fetched it; the kernel checks and sums them).
+data HoldingIn = HoldingIn with
+    owner : Party
+    tranche : Tranche
+    generation : Int
+    shares : Atom
+  deriving (Eq, Show)
+
+-- | One `WarehouseReceipt` offered as collateral, as the lot it will become.
+data ReceiptIn = ReceiptIn with
+    owner : Party
+    lot : PledgedLot
+  deriving (Eq, Show)
+
+-- | The pure form of an `IntentOp` (b.9.9) or housekeeping item (b.9.10): amounts in
+-- atoms, holdings and receipts already fetched. `P` = pure.
+data PureOp
+  = PSeniorDeposit with assets : Atom
+  | PSeniorWithdraw with assets : Atom; holdings : [HoldingIn]
+  | PSeniorRedeem with shares : Atom; holdings : [HoldingIn]
+  | PFirstLossDeposit with assets : Atom
+  | PFirstLossWithdraw with assets : Atom; holdings : [HoldingIn]
+  | PFirstLossRedeem with shares : Atom; holdings : [HoldingIn]
+  | PPostCollateral with receipts : [ReceiptIn]
+  | PWithdrawCollateral with hourAtoms : Atom
+  | PBorrow with assets : Atom; maxFee : Optional Atom
+  | PRepay with assets : Atom
+  | PLiquidate with seizeHourAtoms : Atom; maxRepay : Atom
+  | PCuratorAllocate with assets : Atom
+  | PCuratorDeallocate with assets : Atom
+  | PCollectCuratorFees with shares : Atom
+  | PPayLicence
+  | PSettle
+  | PClearWorthless
+  | PTreasuryCoInvest with assets : Atom
+  | PTreasuryFund with assets : Atom
+  | PTreasuryWithdraw with assets : Atom
+  | PTreasuryRedeemFirstLoss with shares : Atom; holdings : [HoldingIn]
+  | PDonate with assets : Atom
+  | PBurnStale with holdings : [HoldingIn]
+  deriving (Eq, Show)
+
+-- | A pledged lot leaving a position (collateral withdrawal or liquidation seizure).
+-- `whole = False` means the pledged receipt is split: `lot` is the released part (its
+-- receipt id gets a "/1" suffix) and the remainder stays pledged in the position.
+data LotRelease = LotRelease with
+    pledgedCid : ContractId PledgedReceipt
+    lot : PledgedLot
+    whole : Bool
+  deriving (Eq, Show)
+
+-- | What the ledger must do after a successful step. The first nine fields are the
+-- b.9.10 `FillOutcome` atoms (and the Python twin's `Fill`, field for field).
+data FillPlan = FillPlan with
+    assetsIn : Atom                      -- ^ cash pulled from the requester's allocation
+    assetsOut : Atom                     -- ^ cash leaving the pool / treasury book for this item
+    refund : Atom                        -- ^ part of `assetsIn` returned to the requester
+    sharesMinted : Atom
+    sharesBurned : Atom
+    fee : Atom                           -- ^ origination fee to the treasury book
+    repaid : Atom
+    badDebt : Atom
+    seizedHourAtoms : Atom
+    mintTranche : Optional Tranche       -- ^ tranche of `sharesMinted`
+    mintGeneration : Int                 -- ^ first-loss generation of the minted shares
+    shareChange : Atom                   -- ^ listed balance minus burned: re-minted to the owner
+    payout : Atom                        -- ^ cash paid to the requester
+    licencePaid : Atom                   -- ^ cash paid to Petahour from the treasury book
+    postedLots : [PledgedLot]            -- ^ receipts to archive and pledge (append to `lots`)
+    released : [LotRelease]              -- ^ lots handed back as WarehouseReceipts
+  deriving (Eq, Show)
+
+-- | A plan that does nothing.
+emptyPlan : FillPlan
+emptyPlan = FillPlan with
+  assetsIn = 0.0; assetsOut = 0.0; refund = 0.0; sharesMinted = 0.0; sharesBurned = 0.0
+  fee = 0.0; repaid = 0.0; badDebt = 0.0; seizedHourAtoms = 0.0
+  mintTranche = None; mintGeneration = 0; shareChange = 0.0; payout = 0.0; licencePaid = 0.0
+  postedLots = []; released = []
+
+-- | The batch class of an operation (b.9.9 `opClass`): cures, liquidations, deposits,
+-- releases, borrows, redeems, housekeeping.
+pureOpClass : PureOp -> OpClass
+pureOpClass op = case op of
+  PRepay {} -> ClsCure
+  PPostCollateral {} -> ClsCure
+  PLiquidate {} -> ClsLiquidation
+  PSeniorDeposit {} -> ClsDeposit
+  PFirstLossDeposit {} -> ClsDeposit
+  PDonate {} -> ClsDeposit
+  PTreasuryCoInvest {} -> ClsDeposit
+  PTreasuryFund {} -> ClsDeposit
+  PCuratorAllocate {} -> ClsDeposit
+  PWithdrawCollateral {} -> ClsRelease
+  PCuratorDeallocate {} -> ClsRelease
+  PBorrow {} -> ClsBorrow
+  PSeniorWithdraw {} -> ClsRedeem
+  PSeniorRedeem {} -> ClsRedeem
+  PFirstLossWithdraw {} -> ClsRedeem
+  PFirstLossRedeem {} -> ClsRedeem
+  PTreasuryRedeemFirstLoss {} -> ClsRedeem
+  PTreasuryWithdraw {} -> ClsRedeem
+  PCollectCuratorFees {} -> ClsRedeem
+  PSettle -> ClsHousekeeping
+  PPayLicence -> ClsHousekeeping
+  PClearWorthless -> ClsHousekeeping
+  PBurnStale {} -> ClsHousekeeping
+
+-- | Run one operation (no invariant check; see `step`). Error precedence follows the
+-- Solidity modifier and body order of the ported function (b.9.6 table).
+applyOp : StepCtx -> PoolState -> PositionState -> PureOp -> Either Rejection (PoolState, PositionState, FillPlan)
+applyOp ctx s pos op =
+  let p = ctx.params
+      t = ctx.now
+      v = s.vault
+      unchanged (s', plan) = (s', pos, plan)
+  in case op of
+    -- ERC4626.deposit on the senior vault: shares at the PRE-settle price, then `_deposit`
+    -- (settle, pull, mint) and `highWater += a` (a deposit is not a gain).
+    PSeniorDeposit a -> do
+      requireEligible ctx
+      rejectWhen (a == 0.0) "ZeroAmount" [("op", "seniorDeposit")]
+      let sh = toShares a (waterfall p s t) v RoundDown
+          (s1, _) = settle p t s
+          v1 = s1.vault
+          v2 = v1 with idle = v1.idle + a; seniorSupply = v1.seniorSupply + sh; highWater = v1.highWater + a
+      pure ((s1 with vault = v2), pos, emptyPlan with assetsIn = a; sharesMinted = sh; mintTranche = Some Senior)
+
+    -- ERC4626.withdraw: maxWithdraw check, shares rounded UP, then `_withdraw`.
+    PSeniorWithdraw a hs -> do
+      bal <- listedBalance ctx Senior v.flGeneration hs
+      let w = waterfall p s t
+          maxW = toAssets bal w v RoundDown
+      rejectWhen (a > maxW) "ExceededMaxWithdraw" [("max", atomText maxW), ("assets", atomText a)]
+      unchanged <$> seniorExit ctx s a (toShares a w v RoundUp) bal
+
+    -- ERC4626.redeem: maxRedeem (= balance) check, assets rounded DOWN, then `_withdraw`.
+    PSeniorRedeem sh hs -> do
+      bal <- listedBalance ctx Senior v.flGeneration hs
+      rejectWhen (sh > bal) "ExceededMaxRedeem" [("max", atomText bal), ("shares", atomText sh)]
+      unchanged <$> seniorExit ctx s (toAssets sh (waterfall p s t) v RoundDown) sh bal
+
+    PFirstLossDeposit a ->
+      unchanged <$> flDeposit ctx s a
+
+    PFirstLossWithdraw a hs -> do
+      bal <- listedBalance ctx FirstLoss v.flGeneration hs
+      let w = waterfall p s t
+          maxW = flToAssets bal w v RoundDown
+      rejectWhen (a > maxW) "ExceededMaxWithdraw" [("max", atomText maxW), ("assets", atomText a)]
+      unchanged <$> flExit ctx s a (flToShares a w v RoundUp) bal False
+
+    PFirstLossRedeem sh hs -> do
+      bal <- listedBalance ctx FirstLoss v.flGeneration hs
+      rejectWhen (sh > bal) "ExceededMaxRedeem" [("max", atomText bal), ("shares", atomText sh)]
+      unchanged <$> flExit ctx s (flToAssets sh (waterfall p s t) v RoundDown) sh bal False
+
+    -- market.supplyCollateral: eligible, non-empty, per-receipt checks. NO accrual.
+    PPostCollateral receipts -> do
+      requireEligible ctx
+      rejectWhen (null receipts) "ZeroAmount" [("op", "postCollateral")]
+      forA_ receipts (checkReceipt ctx)
+      let added = sum [ hoursToAtoms r.lot.hours | r <- receipts ]
+          pos1 = pos with collateral = pos.collateral + added
+      pure (s, pos1, emptyPlan with postedLots = map (\r -> r.lot) receipts)
+
+    -- market.withdrawCollateral: accrue, take, health check (price only if in debt), then
+    -- the eligibility of the receiver (the Solidity receipt transfer's allow-list check).
+    PWithdrawCollateral x -> do
+      rejectWhen (x == 0.0) "ZeroAmount" [("op", "withdrawCollateral")]
+      let m1 = accrue p t s.market
+      rejectWhen (x > pos.collateral) "InsufficientCollateralBalance"
+        [("requested", atomText x), ("held", atomText pos.collateral)]
+      let (released, kept) = releaseLots x pos.lots
+          pos1 = pos with collateral = pos.collateral - x; lots = kept
+      ok <- healthy p m1 pos1 ctx.quote t
+      rejectWhen (not ok) "InsufficientCollateral" [("debt", atomText (debtOf p m1 pos1 t))]
+      requireEligible ctx
+      pure ((s with market = m1), pos1, emptyPlan with released)
+
+    PBorrow a maxFee -> borrow ctx s pos a maxFee
+
+    -- market.repay: no eligibility and no price needed (a frozen borrower can repay).
+    PRepay a -> do
+      rejectWhen (a == 0.0) "ZeroAmount" [("op", "repay")]
+      let m0 = accrue p t s.market
+          debt = debtOf p m0 pos t
+          paid = min' a debt
+          sh = if paid == debt then pos.borrowShares else mulDivFloor paid (m0.tBS + vsAtoms) (m0.tBA + vaAtoms)
+          m1 = m0 with tBS = m0.tBS - sh; tBA = m0.tBA - min' paid m0.tBA; marketCash = m0.marketCash + paid
+          pos1 = pos with borrowShares = pos.borrowShares - sh
+      pure ((s with market = m1), pos1, emptyPlan with assetsIn = a; repaid = paid; refund = a - paid)
+
+    PLiquidate seize maxRepay -> liquidate ctx s pos seize maxRepay
+
+    PCuratorAllocate a -> do
+      requireRole ctx "NotCurator" ctx.curator
+      s1 <- marketSupply p a t s
+      pure (s1, pos, emptyPlan)
+
+    PCuratorDeallocate a -> do
+      requireRole ctx "NotCurator" ctx.curator
+      s1 <- marketWithdraw p a t s
+      pure (s1, pos, emptyPlan)
+
+    -- LabsTreasury.collectCuratorFees = vault.redeem(shares, treasury, treasury); anyone.
+    PCollectCuratorFees sh -> do
+      rejectWhen (sh > v.curatorFeeShares) "ExceededMaxRedeem"
+        [("max", atomText v.curatorFeeShares), ("shares", atomText sh)]
+      let a = toAssets sh (waterfall p s t) v RoundDown
+          (s1, _) = settle p t s
+      s2 <- raiseCash p a t s1
+      let v2 = s2.vault
+          v3 = v2 with
+                 curatorFeeShares = v2.curatorFeeShares - sh
+                 seniorSupply = v2.seniorSupply - sh
+                 idle = v2.idle - a
+                 highWater = v2.highWater - min' a v2.highWater
+          tr3 = s2.treasury with cash = s2.treasury.cash + a
+      pure ((s2 with vault = v3; treasury = tr3), pos, emptyPlan with assetsOut = a; sharesBurned = sh)
+
+    PPayLicence -> do
+      let (s1, paid) = payLicence p t s
+      pure (s1, pos, emptyPlan with assetsOut = paid; licencePaid = paid)
+
+    -- vault.settle(): anyone, any time. Hardened H3 restricts VOLUNTARY settles to payment
+    -- dates; the settles embedded in deposits and withdrawals are unaffected.
+    PSettle -> do
+      when (p.mode == Hardened && not (null p.paymentDates)) $
+        rejectWhen (dayOf t `notElem` map dayOf p.paymentDates) "SettleNotScheduled" [("day", show (dayOf t))]
+      let (s1, _) = settle p t s
+      pure (s1, pos, emptyPlan)
+
+    -- FirstLossTranche.clearWorthless: settle; only a worthless tranche can be cleared;
+    -- the generation bump replaces the holder list (value-identical, c.1 rule 4).
+    PClearWorthless -> do
+      let (s1, _) = settle p t s
+          w1 = waterfall p s1 t
+      rejectWhen (w1.firstLoss /= 0.0) "StillHasValue" [("firstLoss", atomText w1.firstLoss)]
+      let v1 = s1.vault
+          v2 = v1 with flGeneration = v1.flGeneration + 1; flSupply = 0.0
+      pure ((s1 with vault = v2), pos, emptyPlan)
+
+    -- LabsTreasury.investFirstLoss: clear the licence first, then an ordinary FL deposit
+    -- paid from the treasury book (the holding owner is the treasury).
+    PTreasuryCoInvest a -> do
+      requireRole ctx "NotTreasury" ctx.treasury
+      (s1, paid) <- clearLicence p t s
+      rejectWhen (s1.treasury.cash < a) "InsufficientTreasuryCash"
+        [("cash", atomText s1.treasury.cash), ("assets", atomText a)]
+      let tr2 = s1.treasury with cash = s1.treasury.cash - a
+          s2 = s1 with treasury = tr2
+      (s3, plan) <- flDeposit ctx s2 a
+      pure (s3, pos, plan with licencePaid = paid)
+
+    -- Funding the treasury book (Solidity: tUSD sent to LabsTreasury).
+    PTreasuryFund a -> do
+      requireRole ctx "NotTreasury" ctx.treasury
+      rejectWhen (a == 0.0) "ZeroAmount" [("op", "treasuryFund")]
+      let tr1 = s.treasury with cash = s.treasury.cash + a
+      pure ((s with treasury = tr1), pos, emptyPlan with assetsIn = a)
+
+    -- LabsTreasury.withdraw: the licence is paid first; nothing leaves while any is due.
+    PTreasuryWithdraw a -> do
+      requireRole ctx "NotTreasury" ctx.treasury
+      (s1, paid) <- clearLicence p t s
+      rejectWhen (s1.treasury.cash < a) "InsufficientTreasuryCash"
+        [("cash", atomText s1.treasury.cash), ("assets", atomText a)]
+      let tr2 = s1.treasury with cash = s1.treasury.cash - a
+      pure ((s1 with treasury = tr2), pos, emptyPlan with assetsOut = a; payout = a; licencePaid = paid)
+
+    -- LabsTreasury.redeemFirstLoss: as an FL redeem, proceeds to the treasury book; no
+    -- licence check (as in Solidity).
+    PTreasuryRedeemFirstLoss sh hs -> do
+      requireRole ctx "NotTreasury" ctx.treasury
+      bal <- listedBalance ctx FirstLoss v.flGeneration hs
+      rejectWhen (sh > bal) "ExceededMaxRedeem" [("max", atomText bal), ("shares", atomText sh)]
+      unchanged <$> flExit ctx s (flToAssets sh (waterfall p s t) v RoundDown) sh bal True
+
+    -- Cash sent straight to the vault (the parity hook for tests that mint tUSD into it).
+    PDonate a -> do
+      rejectWhen (a == 0.0) "ZeroAmount" [("op", "donate")]
+      let v1 = v with idle = v.idle + a
+      pure ((s with vault = v1), pos, emptyPlan with assetsIn = a)
+
+    -- Housekeeping: archive first-loss holdings of a cleared (older) generation.
+    PBurnStale hs -> do
+      forA_ hs \h ->
+        rejectWhen (h.tranche /= FirstLoss || h.generation >= v.flGeneration) "GenerationStale"
+          [("generation", show h.generation), ("current", show v.flGeneration)]
+      pure (s, pos, emptyPlan with sharesBurned = sum (map (\h -> h.shares) hs))
+
+-- | `applyOp` followed by the hard invariants of b.9.6. A `Left` whose id is in
+-- `hardErrorIds` must abort the batch in every mode (the caller raises it); any other
+-- `Left` is a soft rejection of this one item.
+step : StepCtx -> PoolState -> PositionState -> PureOp -> Either Rejection (PoolState, PositionState, FillPlan)
+step ctx s pos op = do
+  (s1, pos1, plan) <- applyOp ctx s pos op
+  case invariantViolation ctx.params ctx.now s1 pos1 of
+    Some r -> Left r
+    None -> Right (s1, pos1, plan)
+
+-- | The hard invariants, run after every item in both modes:
+--   * no atom field is negative                      (labs/NegativeState);
+--   * senior + firstLoss == pool                     (labs/TrancheSumMismatch);
+--   * the market holds at least its unlent supply    (labs/ReserveMismatch).
+invariantViolation : PoolParams -> Time -> PoolState -> PositionState -> Optional Rejection
+invariantViolation p t s pos =
+  let tr = s.treasury
+      negatives = negativeFields s.market s.vault
+                    ++ [ n | (n, x) <- [ ("treasury.cash", tr.cash), ("treasury.licencePaid", tr.licencePaid)
+                                       , ("position.borrowShares", pos.borrowShares)
+                                       , ("position.collateral", pos.collateral)
+                                       , ("position.feePaidUpTo", pos.feePaidUpTo) ]
+                           , x < 0.0 ]
+      m = s.market
+  in if not (null negatives)
+       then Some (Rejection (labsId "NegativeState") [("fields", T.intercalate "," negatives)])
+       else
+         let w = waterfall p s t
+         in if w.senior + w.firstLoss /= w.pool
+              then Some (Rejection (labsId "TrancheSumMismatch")
+                           [("senior", atomText w.senior), ("firstLoss", atomText w.firstLoss), ("pool", atomText w.pool)])
+              else if m.marketCash < m.tSA - m.tBA
+                then Some (Rejection (labsId "ReserveMismatch")
+                             [("marketCash", atomText m.marketCash), ("free", atomText (m.tSA - m.tBA))])
+                else None
+
+-- | Ids that abort a whole batch even in Lenient mode (same set as the Python twin's
+-- `HARD_ERRORS`).
+hardErrorIds : [Text]
+hardErrorIds = map labsId
+  [ "ReserveMismatch", "TrancheSumMismatch", "NegativeState", "BatchOrderViolation"
+  , "SeqMismatch", "TimeRegression", "BatchTooLarge", "LedgerTimeSkew" ]
+
+-- | True when the rejection must abort the batch.
+isHardRejection : Rejection -> Bool
+isHardRejection r = labsId r.errorId `elem` hardErrorIds
+
+-- ---------------------------------------------------------------------------------------
+-- Operation bodies and helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | market.borrow. Order: eligible, ZeroAmount, accrue, borrow shares (rounded UP),
+-- InsufficientLiquidity, the price (quote rejection), InsufficientCollateral, then the
+-- origination fee on GROWTH only (the balance above what was already paid on),
+-- SlippageExceeded, [H4 FirstLossTooThin], and the cash leaves the market.
+borrow : StepCtx -> PoolState -> PositionState -> Atom -> Optional Atom -> Either Rejection (PoolState, PositionState, FillPlan)
+borrow ctx s pos a maxFee = do
+  let p = ctx.params
+      t = ctx.now
+  requireEligible ctx
+  rejectWhen (a == 0.0) "ZeroAmount" [("op", "borrow")]
+  let m0 = accrue p t s.market
+      sh = mulDivCeil a (m0.tBS + vsAtoms) (m0.tBA + vaAtoms)
+      m1 = m0 with tBS = m0.tBS + sh; tBA = m0.tBA + a
+      pos1 = pos with borrowShares = pos.borrowShares + sh
+  rejectWhen (m1.tBA > m1.tSA) "InsufficientLiquidity" [("borrowed", atomText m1.tBA), ("supplied", atomText m1.tSA)]
+  ok <- healthy p m1 pos1 ctx.quote t
+  rejectWhen (not ok) "InsufficientCollateral" [("debt", atomText (debtOf p m1 pos1 t))]
+  let bal = debtOf p m1 pos1 t
+      growth = bal - pos1.feePaidUpTo
+      fee = if bal <= pos1.feePaidUpTo then 0.0
+            else mulDivFloor (min' growth a) (intToAtom p.originationFeeBps) bpsAtoms
+      pos2 = if bal <= pos1.feePaidUpTo then pos1 else pos1 with feePaidUpTo = bal
+  case maxFee of
+    Some mf -> rejectWhen (fee > mf) "SlippageExceeded" [("fee", atomText fee), ("maxFee", atomText mf)]
+    None -> pure ()
+  let s1 = s with market = m1
+  case p.minFirstLossBps of
+    Some b -> do
+      let w = waterfall p s1 t
+      rejectWhen (w.firstLoss * bpsAtoms < intToAtom b * m1.tBA) "FirstLossTooThin"
+        [("firstLoss", atomText w.firstLoss), ("borrowed", atomText m1.tBA), ("minBps", show b)]
+    None -> pure ()
+  rejectWhen (a > m1.marketCash) "NegativeState" [("field", "market.marketCash")]
+  let m2 = m1 with marketCash = m1.marketCash - a
+      tr2 = s.treasury with cash = s.treasury.cash + fee
+  pure ((s1 with market = m2; treasury = tr2), pos2, emptyPlan with assetsOut = a - fee; fee; payout = a - fee)
+
+-- | market.liquidate. Order: eligible (liquidator), accrue, no debt -> PositionHealthy,
+-- the price (quote rejection), healthy -> PositionHealthy; then the Morpho sizing:
+-- repaid = ceil(ceil(seized x price / 1e36) x WAD / incentive), capped at the debt (and
+-- then seized = what the debt needs); SlippageExceeded; collateral that runs out with
+-- debt left makes the rest BAD DEBT, written off the suppliers in the same transaction
+-- (so the next `waterfall` already shows the loss).
+liquidate : StepCtx -> PoolState -> PositionState -> Atom -> Atom -> Either Rejection (PoolState, PositionState, FillPlan)
+liquidate ctx s pos seize maxRepay = do
+  let p = ctx.params
+      t = ctx.now
+  requireEligible ctx
+  let m0 = accrue p t s.market
+  rejectWhen (pos.borrowShares == 0.0) "PositionHealthy" [("reason", "noDebt")]
+  q <- ctx.quote
+  ok <- healthy p m0 pos ctx.quote t
+  rejectWhen ok "PositionHealthy" [("debt", atomText (debtOf p m0 pos t)), ("maxBorrow", atomText (maxBorrow p pos q t))]
+  let debt = debtOf p m0 pos t
+      held = valuedCollateral p pos t
+      seized0 = min' seize held
+      repaid0 = mulDivCeil (oracleValue RoundUp seized0 q.price36) wadAtoms p.incentiveWad
+      capped = repaid0 > debt
+      repaid = if capped then debt else repaid0
+      seized =
+        if capped
+          then min' (mulDivReduced RoundDown (mulDivFloor debt p.incentiveWad wadAtoms) oracleScale q.price36) held
+          else seized0
+  rejectWhen (repaid > maxRepay) "SlippageExceeded" [("repaid", atomText repaid), ("maxRepay", atomText maxRepay)]
+  let collateral' = pos.collateral - seized
+      remaining0 = debt - repaid
+      isBad = collateral' == 0.0 && remaining0 /= 0.0
+      bad = if isBad then remaining0 else 0.0
+      remaining = if isBad then 0.0 else remaining0
+      m1 = m0 with tSA = m0.tSA - min' bad m0.tSA; badDebtTotal = m0.badDebtTotal + bad
+      old = pos.borrowShares
+      new = if remaining == 0.0 then 0.0 else mulDivFloor old remaining debt
+      m2 = m1 with
+             tBS = m1.tBS - (old - new)
+             tBA = m1.tBA - min' (repaid + bad) m1.tBA
+             marketCash = m1.marketCash + repaid
+      (released, kept) = releaseLots seized pos.lots
+      pos1 = pos with collateral = collateral'; borrowShares = new; lots = kept
+  pure ( (s with market = m2)
+       , pos1
+       , emptyPlan with
+           assetsIn = maxRepay; repaid; badDebt = bad; refund = maxRepay - repaid
+           seizedHourAtoms = seized; released )
+
+-- | The first-loss tranche's ERC4626.deposit: shares at the PRE-settle price, then
+-- `_deposit` (vault.settle, mint, `vault.fundFirstLoss`: capital, mark and idle grow).
+flDeposit : StepCtx -> PoolState -> Atom -> Either Rejection (PoolState, FillPlan)
+flDeposit ctx s a = do
+  let p = ctx.params
+      t = ctx.now
+  requireEligible ctx
+  rejectWhen (a == 0.0) "ZeroAmount" [("op", "firstLossDeposit")]
+  let sh = flToShares a (waterfall p s t) s.vault RoundDown
+      (s1, _) = settle p t s
+      v1 = s1.vault
+      v2 = v1 with
+             flSupply = v1.flSupply + sh
+             firstLossCapital = v1.firstLossCapital + a
+             highWater = v1.highWater + a
+             idle = v1.idle + a
+  pure ( (s1 with vault = v2)
+       , emptyPlan with assetsIn = a; sharesMinted = sh; mintTranche = Some FirstLoss; mintGeneration = v1.flGeneration )
+
+-- | The shared tail of senior withdraw/redeem (`ComputeCreditVault._withdraw`): settle
+-- first (else the last lender out would leave the curator's fee behind), raise cash
+-- from the market, burn, pay, and lower the mark (a withdrawal is not a loss).
+seniorExit : StepCtx -> PoolState -> Atom -> Atom -> Atom -> Either Rejection (PoolState, FillPlan)
+seniorExit ctx s a sh bal = do
+  let p = ctx.params
+      t = ctx.now
+      (s1, _) = settle p t s
+  s2 <- raiseCash p a t s1
+  rejectWhen (sh > bal) "InsufficientShares" [("shares", atomText sh), ("balance", atomText bal)]
+  let v2 = s2.vault
+      v3 = v2 with
+             seniorSupply = v2.seniorSupply - sh
+             idle = v2.idle - a
+             highWater = v2.highWater - min' a v2.highWater
+  pure ( (s2 with vault = v3)
+       , emptyPlan with assetsOut = a; sharesBurned = sh; shareChange = bal - sh; payout = a )
+
+-- | The first-loss exit (`FirstLossTranche._withdraw` -> `vault.releaseFirstLoss`):
+-- [Hardened H2 notice and emergency lock], settle, capital -= a (FirstLossUnderflow),
+-- lower the mark, raise cash, burn, pay (or credit the treasury book).
+flExit : StepCtx -> PoolState -> Atom -> Atom -> Atom -> Bool -> Either Rejection (PoolState, FillPlan)
+flExit ctx s a sh bal toTreasury = do
+  let p = ctx.params
+      t = ctx.now
+  when (p.mode == Hardened) $ do
+    rejectWhen (toSeconds ctx.requestedAt + p.flNoticeSeconds > toSeconds t) "FirstLossNotice"
+      [("requestedAt", show (toSeconds ctx.requestedAt)), ("now", show (toSeconds t))]
+    case ctx.quote of
+      Right q | q.emergency && toSeconds t - toSeconds q.asOf < 7 * daySeconds ->
+        reject "FirstLossLocked" [("asOf", show (toSeconds q.asOf))]
+      _ -> pure ()
+  let (s1, _) = settle p t s
+      v1 = s1.vault
+  rejectWhen (a > v1.firstLossCapital) "FirstLossUnderflow"
+    [("assets", atomText a), ("capital", atomText v1.firstLossCapital)]
+  let v2 = v1 with
+             firstLossCapital = v1.firstLossCapital - a
+             highWater = v1.highWater - min' a v1.highWater
+  s3 <- raiseCash p a t (s1 with vault = v2)
+  rejectWhen (sh > bal) "InsufficientShares" [("shares", atomText sh), ("balance", atomText bal)]
+  let v3 = s3.vault
+      v4 = v3 with idle = v3.idle - a; flSupply = v3.flSupply - sh
+      tr4 = if toTreasury then s3.treasury with cash = s3.treasury.cash + a else s3.treasury
+  pure ( (s3 with vault = v4; treasury = tr4)
+       , emptyPlan with
+           assetsOut = a; sharesBurned = sh; shareChange = bal - sh
+           payout = if toTreasury then 0.0 else a )
+
+-- | `LabsTreasury._clearLicence`: pay what cash allows, then refuse if anything is still
+-- due (LicenceUnpaid, meta due). Returns the state and the amount paid to Petahour.
+clearLicence : PoolParams -> Time -> PoolState -> Either Rejection (PoolState, Atom)
+clearLicence p t s = do
+  let (s1, paid) = payLicence p t s
+      due = licenceDue p s1.market s1.treasury t
+  rejectWhen (due /= 0.0) "LicenceUnpaid" [("due", atomText due)]
+  pure (s1, paid)
+
+-- | Check and sum the listed holdings: each must be the requester's (CashInputMismatch),
+-- of the right tranche (CashInputMismatch), and first-loss holdings of the current
+-- generation (GenerationStale: shares of a cleared generation are worth nothing).
+listedBalance : StepCtx -> Tranche -> Int -> [HoldingIn] -> Either Rejection Atom
+listedBalance ctx tranche gen hs = do
+  forA_ hs \h -> do
+    rejectWhen (Some h.owner /= ctx.requester) "CashInputMismatch"
+      [("reason", "notOwner"), ("owner", partyToText h.owner)]
+    rejectWhen (h.tranche /= tranche) "CashInputMismatch" [("reason", "wrongTranche")]
+    rejectWhen (tranche == FirstLoss && h.generation /= gen) "GenerationStale"
+      [("generation", show h.generation), ("current", show gen)]
+  pure (sum (map (\h -> h.shares) hs))
+
+-- | The per-receipt posting checks, in the b.9.6 order (same ids and meta as
+-- `Labs.Receipts.checkPostable`).
+checkReceipt : StepCtx -> ReceiptIn -> Either Rejection ()
+checkReceipt ctx r = do
+  let p = ctx.params
+      l = r.lot
+  rejectWhen (Some r.owner /= ctx.requester) "CashInputMismatch" [("reason", "notOwner"), ("receiptId", l.receiptId)]
+  rejectWhen (l.sku /= p.sku) "WrongSku" [("receiptSku", l.sku), ("poolSku", p.sku)]
+  rejectWhen (l.expiry <= ctx.now) "ReceiptExpired" [("receiptId", l.receiptId)]
+  rejectWhen (l.expiry > p.maturity) "BucketMismatch" [("receiptId", l.receiptId)]
+
+-- | `onlyEligible` / the ERC-20 `_update` allow-list check on the requester.
+requireEligible : StepCtx -> Either Rejection ()
+requireEligible ctx = case ctx.requester of
+  Some _ | ctx.requesterEligible -> Right ()
+  _ -> reject "NotEligible" [("who", fromOptional "none" (fmap partyToText ctx.requester))]
+
+-- | Role check (curator, treasury).
+requireRole : StepCtx -> Text -> Party -> Either Rejection ()
+requireRole ctx errorName party =
+  rejectWhen (ctx.requester /= Some party) errorName
+    [("who", fromOptional "none" (fmap partyToText ctx.requester))]
+
+-- | Day number since the epoch (Hardened H3 payment dates).
+dayOf : Time -> Int
+dayOf t = toSeconds t / daySeconds      -- times after the epoch: truncation == floor
+
+-- | Take `amount` hour atoms of lots, FIFO by expiry ascending (then receipt id),
+-- splitting the last one. Returns the released parts and the lots that stay pledged
+-- (a split lot stays under its old cid with the remaining hours; the ledger replaces it
+-- by the remainder `Pledged_Release` returns).
+releaseLots : Atom -> [(ContractId PledgedReceipt, PledgedLot)] -> ([LotRelease], [(ContractId PledgedReceipt, PledgedLot)])
+releaseLots amount lots =
+  let sorted = sortOn (\(_, l) -> (l.expiry, l.receiptId)) lots
+      go (remaining, out, keep) (cid, l) =
+        let h = hoursToAtoms l.hours
+        in if remaining == 0.0 then (remaining, out, keep ++ [(cid, l)])
+           else if h <= remaining then (remaining - h, out ++ [LotRelease cid l True], keep)
+           else
+             let part = l with receiptId = splitId l.receiptId 1; hours = atomsToHours remaining
+                 rest = l with hours = atomsToHours (h - remaining)
+             in (0.0, out ++ [LotRelease cid part False], keep ++ [(cid, rest)])
+      (_, released, kept) = foldl go (amount, [], []) sorted
+  in (released, kept)
+
+-- | Append newly pledged lots (created by the ledger from a plan's `postedLots`).
+appendLots : [(ContractId PledgedReceipt, PledgedLot)] -> PositionState -> PositionState
+appendLots new pos = pos with lots = pos.lots ++ new
+
+-- | Atoms as plain integer text for error meta ("1000000", not "1000000.0").
+atomText : Atom -> Text
+atomText a =
+  let t = show a
+  in fromOptional t (T.stripSuffix ".0" t)

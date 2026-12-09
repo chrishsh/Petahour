@@ -1,0 +1,58 @@
+%% Petahour Labs on Canton - liquidation sequence (embedded in docs/04_sequences.md).
+%% Source: BUILD_SPEC b.2 (TcpiFeed_Publish), b.12 (Monitor_Flag, StandingBid), b.9.6 (OpLiquidate), b.9.10 (priority batches), b.13 (authority).
+%% Amounts are the S6 crash pins (T-S6, notebook N30).
+sequenceDiagram
+  autonumber
+  participant FED as TCPI federation (2 of 3 signers)
+  participant FEED as TcpiFeed (sig petahour-oracle)
+  participant MON as liquidation monitor (P-L, readAs labs-ops)
+  participant MD as MonitorDelegation (sig labs-ops)
+  participant OPP as LiquidationOpportunity (sig labs-ops, obs monitor and liquidators)
+  actor LIQ as liquidator1 or labs-desk
+  participant CASH as UsdcxRules (sig usdcx-admin)
+  participant BID as StandingBid (sig liquidator)
+  participant INT as IntentFactory and PoolIntent
+  participant BAT as labs-batcher
+  participant LED as PoolLedger (single writer)
+  participant POS as LoanPosition (sig labs-ops and borrower1)
+  participant PLG as PledgedReceipt liens
+  participant SAT as PoolSnapshot, LicenceLedger, CuratorFeeLedger
+
+  FED->>FEED: TcpiFeed_Publish(next day, answer 1.4614, emergency 0, sigs)
+  FEED-->>FED: rejected with labs/DeviationTooLarge (bps 6000, limit 2500)
+  FED->>FEED: TcpiFeed_Publish(next day, answer 1.4614, emergency 1, 2-of-3 sigs that cover the emergency flag)
+  FEED-->>FED: new TcpiRound (emergency) and successor TcpiFeed
+  MON->>MON: read PoolLedger and LoanPositions from PQS, compute health with reference.pool at the new quote
+  MON->>MD: Monitor_Flag(ledgerCid, positionCid, feedCid, flagTime), actAs monitor, readAs labs-ops
+  MD->>MD: requireLedgerTimeNear flagTime, fetch ledger, position and quote, require NOT healthy else labs/PositionHealthy
+  MD->>OPP: create LiquidationOpportunity(borrower, positionId, debt, collateralHours, maxBorrow, flaggedAt, quoteRoundId)
+  OPP-->>LIQ: liquidators see the opportunity, never the LoanPosition itself
+  alt normal mode: liquidation intent
+    LIQ->>CASH: UsdcxRules_Allocate(executor labs-ops, sender liquidator, receiver labs-ops, amount maxRepay, settleBefore at or after the deadline)
+    CASH-->>LIQ: UsdcxAllocation over a locked holding
+    LIQ->>INT: IntentFactory_Submit(OpLiquidate borrower positionId seizeHours maxRepay, allocationCid, credentialCid)
+    INT-->>LIQ: PoolIntent in class Liquidation
+  else crash mode: standing pre-funded bid
+    LIQ->>CASH: UsdcxRules_LockForBid(owner liquidator, amount, lockHolder labs-ops, expiresAt)
+    LIQ->>BID: create StandingBid(lockedCid, maxRepayPerFill, maxPricePerHour, expiresAt, createdAt, receiptsTo)
+    Note over BID: labs-desk, a protocol member, keeps a backstop bid that is filled last
+  end
+  BAT->>LED: priority batch via Batch_Apply: class Liquidation items only (ItemBidFill and OpLiquidate), K up to 100
+  LED->>LED: the batch checks of the borrow sequence, then fetchQuote (the emergency round is fresh)
+  LED->>POS: fetch LoanPosition of borrower1
+  Note over LED: OpLiquidate step: liquidator eligible, accrue, borrowShares == 0 or healthy gives PositionHealthy<br/>seized = min(seizeHours atoms, held)<br/>repaid = mulDivCeil(mulDivCeil(seized, price36, 1e36), WAD, incentiveWad)<br/>if repaid > debt then repaid = debt and seized = min(mulDivFloor(mulDivFloor(debt, incentiveWad, WAD), 1e36, price36), held)<br/>repaid > maxRepay gives SlippageExceeded<br/>collateral -= seized. If collateral == 0 and debt remains then badDebt = remaining, tSA -= badDebt, badDebtTotal += badDebt
+  alt the item is a PoolIntent
+    LED->>INT: PoolIntent_Fill(plan): Allocation_ExecuteTransfer of maxRepay into pool cash, refund of maxRepay - repaid by preapproval
+  else the item is a StandingBid fill
+    LED->>BID: StandingBid_Fill(plan): repaid at most maxRepayPerFill and price at most maxPricePerHour, else SlippageExceeded
+    BID->>CASH: UsdcxRules_SpendLocked(owner liquidator, lockHolder labs-ops, repaid to the labs-ops preapproval)
+    BID-->>LED: successor bid over the remaining locked holding
+  end
+  LED->>PLG: Pledged_Release(hours) on lots FIFO by expiry, the last lot is split
+  PLG-->>LIQ: new WarehouseReceipts for the liquidator (or receiptsTo)
+  LED->>POS: LoanPosition_Apply(next), authority from the signatories labs-ops and borrower1
+  LED->>LED: the PoolLedger successor carries the new badDebtTotal, so the next waterfall read charges first-loss in this same transaction
+  LED->>SAT: HkSettle sorts last (class Housekeeping): Licence_Replace, Curator_Replace, Snapshot_Replace
+  LED-->>BAT: BatchResult with FillOutcome(repaid, badDebt, seizedHourAtoms)
+  MON->>OPP: Opportunity_Expire once the position is filled or healthy again
+  Note over FED,SAT: S6 pins: repaid 1,089.45, bad debt 791.47, first-loss 3,001.73 to 2,210.26, senior 20,004.94, Labs share 197.87

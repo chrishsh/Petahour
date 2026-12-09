@@ -1,0 +1,206 @@
+-- Copyright (c) 2026 Petahour Labs. Demo code for a proof of concept.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | T-S6 (BUILD_SPEC c.1 / c.2): the Solidity S6 scenario replayed on the LEDGER (real
+-- batches, real cash, real receipts) and asserted at cent precision: every pin must be
+-- within half a cent (5,000 USD atoms) of the published S6 figures. The same scenario
+-- runs in the Python reference (tests/test_reference_s6.py); the steps and the order of
+-- the value reads below follow it line by line.
+--
+--   1. senior1 deposits 20,000; junior1 2,250 first loss; the Labs treasury funds its
+--      book with 750 and co-invests it (25% of first loss); the curator allocates 23,000.
+--   2. borrower1 posts 1,000 h (expiring start + 20 d) and draws 98% of its limit
+--      (limit 1,918.05 -> borrow 1,879.69, fee 9.40).
+--   3. borrower2 posts 10,000 h (start + 60 d) and draws 18,796.89: utilisation 89.9%.
+--   4. one day later, settle: interest 6.7979; curator +0.6798; seniors +4.3843;
+--      first loss +1.7338 (Labs' share +0.4335); licence accrued 0.0566.
+--   5. borrower2 repays everything; settle; a "thin" day pays first loss nothing.
+--   6. a 60% crash print is refused (DeviationTooLarge, bps 6000) unless emergency.
+--   7. liquidator1 liquidates all of p1: repaid 1,089.45, bad debt 791.47 booked IN THE
+--      SAME TRANSACTION; seniors stay at 20,004.94; first loss 3,001.73 -> 2,210.26;
+--      Labs' co-investment loses 197.87.
+--
+-- Values are read with the pure functions of Labs.Pool.Logic on the ledger's state at
+-- ledger time (the same functions the batch runs), and cross-checked against the
+-- PoolSnapshot satellite (b.9.11) wherever the batch refreshed it.
+module Test.S6 where
+
+import Daml.Script
+
+import Labs.Math (Atom)
+import Labs.Oracle (quotePure)
+import qualified Labs.Pool.Logic as L
+import Labs.Pool.Intent (IntentOp(..))
+import Labs.Pool.Ledger (poolStateOf)
+import Labs.Pool.Snapshot (PoolSnapshot(..))
+import Labs.Pool.State (PoolState(..), PositionState(..), Waterfall(..))
+import Labs.Receipts (WarehouseReceipt)
+import Labs.Types
+import Labs.Units (hoursToAtoms, sharesToAtoms, usdToAtoms)
+import Test.Escape (monitorOf, secondsFrom, tryFlag)
+import Test.Setup
+
+-- | Half a cent in USD atoms: the c.1 tolerance of every S6 pin.
+halfCent : Atom
+halfCent = 5000.0
+
+-- | Assert `actual` is within half a cent of the USD figure `pin`.
+pinCents : Text -> Decimal -> Atom -> Script ()
+pinCents what pin actual = assertAtoms what (usdToAtoms pin) actual halfCent
+
+-- | The S6 print (and its 40% crash).
+s6Answer, s6CrashAnswer : Numeric 8
+s6Answer = 3.65342900
+s6CrashAnswer = 1.46137160
+
+-- | The pool state now (ledger + treasury book).
+stateNow : World -> Script PoolState
+stateNow w = do
+  (_, l) <- ledgerOf w defaultPoolId
+  (_, t) <- treasuryOf w defaultPoolId
+  pure (poolStateOf l t)
+
+-- | The values the S6 notes track, read at ledger time.
+data Vals = Vals with
+    senior1 : Atom      -- ^ what senior1's shares redeem for
+    flClaim : Atom      -- ^ the first-loss claim (waterfall)
+    curator : Atom      -- ^ value of the curator's fee shares
+    labs : Atom         -- ^ what the treasury's first-loss shares redeem for
+    tSA : Atom
+    wf : Waterfall
+  deriving (Eq, Show)
+
+valsNow : World -> Script Vals
+valsNow w = do
+  t <- getTime
+  st <- stateNow w
+  s1 <- sharesIn w defaultPoolId w.senior1 Senior
+  tf <- sharesIn w defaultPoolId w.treasury FirstLoss
+  let p = defaultParams
+      wf = L.waterfall p st t
+  pure Vals with
+    senior1 = L.seniorValueOf p st t (sharesToAtoms s1)
+    flClaim = wf.firstLoss
+    curator = L.curatorValue p st t
+    labs = L.firstLossValueOf p st t (sharesToAtoms tf)
+    tSA = st.market.tSA
+    wf
+
+-- | Mint `hours` on P-1 expiring at start + `d` days and hand them to `who`.
+receiptFor : World -> Party -> Int -> Int -> Script (ContractId WarehouseReceipt)
+receiptFor w who hours d = do
+  now <- getTime
+  rc <- mintReceipt w w.host1 hours (d * 86400 - secondsFrom start now)
+  transferReceipt w rc w.host1 who
+
+-- | The borrow limit of `who`'s position now (Parity: the lots do not matter, only the
+-- recorded collateral), under the feed's current print.
+limitOf : World -> Party -> Text -> Script Atom
+limitOf w who positionId = do
+  t <- getTime
+  Some (_, pos) <- positionOf w defaultPoolId who positionId
+  (_, feed) <- currentFeed w
+  (_, cfg) <- oracleConfig w
+  q <- case quotePure cfg feed.keyset feed.latest t of
+    Right q -> pure q
+    Left r -> abort ("no quote: " <> show r)
+  let ps = PositionState with
+        borrowShares = pos.borrowShares; collateral = hoursToAtoms pos.collateralHours
+        feePaidUpTo = pos.feePaidUpTo; lots = []
+  pure (L.maxBorrow defaultParams ps q t)
+
+-- | T-S6 on the ledger, every c.2 pin at half a cent.
+t_s6_01_ledgerCentPrecision : Script ()
+t_s6_01_ledgerCentPrecision = script do
+  w <- setupWorld Parity defaultParams
+  let p = defaultParams
+  advance 1
+  _ <- publish w s6Answer False
+  -- 1. the book
+  _ <- single w w.senior1 (OpSeniorDeposit 20000.0)
+  _ <- single w w.junior1 (OpFirstLossDeposit 2250.0)
+  _ <- mintTo w w.treasury 750.0
+  _ <- single w w.treasury (OpTreasuryFund 750.0)
+  _ <- single w w.treasury (OpTreasuryCoInvest 750.0)
+  _ <- single w w.curator (OpCuratorAllocate 23000.0)
+  -- 2. borrower1 at 98% of its limit
+  rc1 <- receiptFor w w.borrower1 1000 20
+  _ <- single w w.borrower1 (OpPostCollateral "p1" [rc1])
+  limit1 <- limitOf w w.borrower1 "p1"
+  pinCents "limit1 1,918.05" 1918.05 limit1
+  f1 <- single w w.borrower1 (OpBorrow "p1" 1879.69 10.0)
+  assertAtoms "borrow1 1,879.69 exactly" (usdToAtoms 1879.69) (f1.assetsOut + f1.fee) 0.0
+  pinCents "fee1 9.40" 9.40 f1.fee
+  -- 3. borrower2
+  rc2 <- receiptFor w w.borrower2 10000 60
+  _ <- single w w.borrower2 (OpPostCollateral "p2" [rc2])
+  f2 <- single w w.borrower2 (OpBorrow "p2" 18796.89 100.0)
+  assertAtoms "borrow2 18,796.89 exactly" (usdToAtoms 18796.89) (f2.assetsOut + f2.fee) 0.0
+  t0 <- getTime
+  st0 <- stateNow w
+  assertEqual "utilisation 89.89% (89.9% at one decimal)" 8989.0 (L.utilisationBps p st0.market t0)
+  -- 4. one day, then settle
+  base <- valsNow w
+  advance 86400
+  t1 <- getTime
+  st1 <- stateNow w
+  pinCents "interest 6.7979" 6.7979 (L.viewSA p st1.market t1 - base.tSA)
+  _ <- single w w.anyone OpSettle
+  day1 <- valsNow w
+  pinCents "curator +0.6798" 0.6798 (day1.curator - base.curator)
+  pinCents "seniors +4.3843" 4.3843 (day1.senior1 - base.senior1)
+  pinCents "first loss +1.7338" 1.7338 (day1.flClaim - base.flClaim)
+  pinCents "Labs +0.4335" 0.4335 (day1.labs - base.labs)
+  st1' <- stateNow w
+  pinCents "licence accrued 0.0566" 0.0566 (L.licenceAccrued p st1'.market t1)
+  -- the settle refreshed the snapshot: it agrees with the waterfall
+  [(_, snap1)] <- query @PoolSnapshot w.ops
+  assertEqual "snapshot asOf" t1 snap1.asOf
+  assertEqual "snapshot senior" day1.wf.senior snap1.senior
+  assertEqual "snapshot first loss" day1.wf.firstLoss snap1.firstLoss
+  -- 5. borrower2 repays everything (repay caps at the debt and refunds the rest)
+  fr <- single w w.borrower2 (OpRepay "p2" 19000.0)
+  assertTrue "p2 repaid in full" (fr.refund > 0.0)
+  Some (_, p2) <- positionOf w defaultPoolId w.borrower2 "p2"
+  assertEqual "p2 debt-free" 0.0 p2.borrowShares
+  _ <- single w w.anyone OpSettle
+  fl1 <- (.flClaim) <$> valsNow w
+  advance 86400
+  _ <- single w w.anyone OpSettle
+  fl2 <- (.flClaim) <$> valsNow w
+  assertAtoms "a thin day pays first loss nothing" 0.0 (fl2 - fl1) 0.0
+  -- 6. prints: the crash is refused unless emergency
+  (_, feed) <- currentFeed w
+  now <- getTime
+  let nextDay = case feed.latest of
+        Some l -> l.day + 1
+        None -> 1
+  expectLabsErrorMeta "DeviationTooLarge" [("bps", "6000")] (tryPublish w (defaultPrint nextDay now s6CrashAnswer))
+  _ <- publish w s6CrashAnswer True
+  -- the monitor can now flag p1 (Monitor_Flag happy path)
+  mcid <- monitorOf w
+  oppCid <- expectOk "flag p1" (tryFlag w mcid "p1" now)
+  Some opp <- queryContractId w.monitor oppCid
+  assertTrue "flag: debt > maxBorrow" (opp.debt > opp.maxBorrow)
+  -- 7. liquidate all of p1
+  before <- valsNow w
+  pinCents "seniors before 20,004.94" 20004.94 before.senior1
+  pinCents "first loss before 3,001.73" 3001.73 before.flClaim
+  fl <- single w w.liquidator1 (OpLiquidate w.borrower1 "p1" 1000.0 1500.0)
+  pinCents "repaid 1,089.45" 1089.45 fl.repaid
+  pinCents "bad debt 791.47" 791.47 fl.badDebt
+  (_, lLiq) <- ledgerOf w defaultPoolId
+  assertEqual "bad debt booked in the liquidation transaction" fl.badDebt lLiq.market.badDebtTotal
+  -- T-FLY-10: the liquidation batch refreshed the snapshot (a loss was booked, no settle)
+  [(_, snapL)] <- query @PoolSnapshot w.ops
+  afterLiq <- valsNow w
+  assertEqual "snapshot seq = liquidation batch" lLiq.batchSeq snapL.batchSeq
+  assertEqual "snapshot shows the bad debt" fl.badDebt snapL.badDebtTotal
+  assertEqual "snapshot shows the first-loss claim after the loss" afterLiq.wf.firstLoss snapL.firstLoss
+  pinCents "seniors after the liquidation 20,004.94" 20004.94 afterLiq.senior1
+  _ <- single w w.anyone OpSettle
+  after <- valsNow w
+  pinCents "seniors after settle 20,004.94" 20004.94 after.senior1
+  pinCents "first loss after 2,210.26" 2210.26 after.flClaim
+  pinCents "Labs loses 197.87" 197.87 (before.labs - after.labs)
+  checkReserve w

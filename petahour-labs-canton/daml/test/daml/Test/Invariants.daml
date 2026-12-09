@@ -1,0 +1,835 @@
+-- | T-INV (BUILD_SPEC c, VaultInvariant): the vault invariants under long random sequences.
+--
+-- The Solidity suite runs Foundry's invariant fuzzer over a `VaultHandler` (deposit, redeem,
+-- lend, borrow, repay, let time pass, crash the price, settle, collect fees, clear a wiped-out
+-- tranche) and checks six invariants after every call. The Python reference ports that
+-- handler (`reference/invariants.py`) and its seeded runs 0..7 are what `trace_inv_0..7`
+-- record. Those trace files are produced by a later stage, so this module freezes the same
+-- runs directly: every handler call with its random draws (`invSeqs`, generated from the
+-- Python reference), replayed here by a Daml port of the handler on pure state.
+--
+-- After EVERY call the six invariants are checked:
+--   T-INV-01 theTranchesAddUpToThePool        senior + firstLoss == pool (exact)
+--   T-INV-02 settlingMovesNoOnesMoney         settle (on a copy) moves no tranche (+-3 atoms)
+--   T-INV-03 seniorsAreProtectedWhileFirstLossLasts  no senior price drop while FL > 0
+--   T-INV-04 seniorsStopAtTheirHurdle         senior price <= hurdle while FL > 0
+--   T-INV-05 aWipedOutTrancheCanAlwaysRestart clear + 1,000 deposit keeps its value (copy)
+--   T-INV-06 everyoneCanGetOut                full repay, every holder redeems to 0 (copy)
+-- and at the end the pool must equal the Python reference's, atom for atom.
+-- T-INV-07 repeats deposit / lend / borrow / crash to 5% / repay / clear three times.
+--
+-- Pure state makes the Foundry "try on a snapshot" checks trivial: a copy is just a value
+-- (on a ledger it would be a `trySubmit` of a doomed transaction).
+--
+-- The same invariants are ALSO checked on the LEDGER (section at the end, E1.4b): a seeded
+-- pseudo-random run of real intents and batches (deposits, exits, curator moves, borrows,
+-- repays, settles, time, price moves, crashes and liquidations), with T-INV-01..04, the
+-- reserve (T-RES-01) and "the books match the contracts" checked after EVERY batch, and
+-- T-INV-06 (everyone can get out) by actually unwinding the pool at the end.
+--
+-- The handler's oracle is the Python "feed" mode: haircut 10,000 and an answer of
+-- 1,000,000,000,000.00000000, so price36 = 1e36 (one collateral atom buys one loan atom).
+-- `junior2` of the handler is played by `newcomer`.
+module Test.Invariants where
+
+import Daml.Script
+import DA.Action (foldlA, unless, void, when)
+
+import Labs.Errors (Rejection(..))
+import Labs.Math
+import Labs.Pool.Config
+import Labs.Pool.Logic
+import Labs.Receipts (PledgedLot(..))
+import Labs.Time (toSeconds)
+import Labs.Units (atomsToAnswer, atomsToHours)
+import Test.PoolPure
+import Test.Setup (start)
+
+-- the ledger-level run (E1.4b)
+import DA.Foldable (forA_)
+import Labs.Oracle (Quote(..), quotePure)
+import Labs.Pool.Holding (TrancheHolding(..))
+import Labs.Pool.Intent (FillOutcome(..), IntentOp(..))
+import Labs.Pool.Ledger (ItemOutcome(..), poolStateOf)
+import Labs.Pool.Position (LoanPosition(..))
+import Labs.Pool.Snapshot (PoolSnapshot(..))
+import Labs.Pool.State (PoolState(..), PositionState(..))
+import Labs.Types (BatchMode(..), Mode(..), Tranche(..))
+import Labs.Units (atomsToShares, atomsToUsd, hoursToAtoms, sharesToAtoms, usdToAtoms)
+import qualified Test.Setup as S
+
+-- ---------------------------------------------------------------------------------------
+-- The handler (port of `VaultHandler`, feed oracle)
+-- ---------------------------------------------------------------------------------------
+
+-- | One handler call: its name and the random draws the Python run made for it.
+data InvCall = InvCall with
+    name : Text
+    who : Int
+    bps : Int
+    extra : Int        -- ^ assets (seniorIn, firstLossIn), seconds (pass), keepBps (crash)
+  deriving (Eq, Show)
+
+-- | The Python reference's pool at the end of a run (atoms, seconds, counters).
+data InvFinal = InvFinal with
+    elapsed : Int
+    pool : Int
+    senior : Int
+    firstLoss : Int
+    flGeneration : Int
+    tSA : Int
+    tBA : Int
+    badDebt : Int
+    losses : Int
+    seniorLosses : Int
+    seniorExits : Int
+    firstLossExits : Int
+    ledgerSteps : Int  -- ^ steps in the Python trace (informational)
+  deriving (Eq, Show)
+
+data InvSeq = InvSeq with
+    seed : Int
+    calls : [InvCall]
+    final : InvFinal
+  deriving (Eq, Show)
+
+-- | Handler state: the pool plus the Solidity handler's coverage counters.
+data H = H with
+    sim : Sim
+    losses : Int
+    seniorLosses : Int
+    seniorExits : Int
+    firstLossExits : Int
+    seniorPriceDrops : Int
+  deriving (Eq, Show)
+
+-- | price36 = 1e36 at a 10,000 bps haircut.
+feedOne : Atom
+feedOne = 100000000000000000000.0
+
+-- | Receipts never expire inside a run: maturity 100 years out.
+handlerParams : PoolParams
+handlerParams = defaultParams with maturity = at (36500 * day)
+
+newHandler : Cast -> H
+newHandler cast =
+  let sim0 = newSim cast handlerParams
+  in H with
+       sim = sim0 with haircutBps = 10000; lastPrint = Some (Print (atomsToAnswer feedOne) start False)
+       losses = 0
+       seniorLosses = 0
+       seniorExits = 0
+       firstLossExits = 0
+       seniorPriceDrops = 0
+
+seniorOf, juniorOf : Cast -> Int -> Party
+seniorOf cast i = if i % 2 == 0 then cast.senior1 else cast.senior2
+juniorOf cast i = if i % 2 == 0 then cast.junior1 else cast.newcomer
+
+-- | `x * bps / 10,000` rounded down.
+bpsOf : Atom -> Int -> Atom
+bpsOf x b = floorDiv (x * intToAtom b) 10000.0
+
+-- | `_price(keepBps)`: publish an emergency print at keepBps of `feedOne`, unless that exact
+-- print is already current; a new print needs a later `asOf`, hence the one-second skip.
+priceAt : Int -> Sim -> Sim
+priceAt keepBps sim =
+  let want = atomsToAnswer (bpsOf feedOne keepBps)
+  in case sim.lastPrint of
+       Some pr
+         | pr.answer == want && pr.asOf == sim.now -> sim
+         | pr.asOf >= sim.now -> publish want True (warp 1 sim)
+       _ -> publish want True sim
+
+-- | `vault.convertToAssets(1e24)`: the handler's senior price probe.
+seniorProbe : Sim -> Atom
+seniorProbe sim = toAssets 1000000000000000000000000.0 (wf sim) sim.state.vault RoundDown
+
+-- | `_try`: a soft rejection leaves the pool unchanged; a hard one aborts the test.
+tryOp : Sim -> Either Rejection (Sim, FillPlan) -> Script (Sim, Bool)
+tryOp sim r = case r of
+  Right (sim', _) -> pure (sim', True)
+  Left rej
+    | isHardRejection rej -> abort ("hard rejection in a handler call: " <> rej.errorId <> " " <> show rej.meta)
+    | otherwise -> pure (sim, False)
+
+seniorIn : Int -> Atom -> H -> Script H
+seniorIn w assets h = do
+  sim' <- ok_ "seniorIn" (act h.sim (seniorOf h.sim.cast w) (PSeniorDeposit assets))
+  pure h with sim = sim'
+
+seniorOut : Int -> Int -> H -> Script H
+seniorOut w b h = do
+  let a = seniorOf h.sim.cast w
+      shares = bpsOf (seniorShares h.sim a) b
+  if shares == 0.0 then pure h else do
+    (sim', done) <- tryOp h.sim (act h.sim a (PSeniorRedeem shares (seniorHoldings h.sim a)))
+    pure h with sim = sim'; seniorExits = h.seniorExits + (if done then 1 else 0)
+
+firstLossIn : Int -> Atom -> H -> Script H
+firstLossIn w assets h = do
+  (sim', _) <- tryOp h.sim (act h.sim (juniorOf h.sim.cast w) (PFirstLossDeposit assets))
+  pure h with sim = sim'
+
+firstLossOut : Int -> Int -> H -> Script H
+firstLossOut w b h = do
+  let a = juniorOf h.sim.cast w
+      shares = bpsOf (flShares h.sim a) b
+  if shares == 0.0 then pure h else do
+    (sim', done) <- tryOp h.sim (act h.sim a (PFirstLossRedeem shares (flHoldings h.sim a)))
+    pure h with sim = sim'; firstLossExits = h.firstLossExits + (if done then 1 else 0)
+
+lend : Int -> H -> Script H
+lend b h = do
+  let idle = bpsOf h.sim.state.vault.idle b
+  if idle == 0.0 then pure h else do
+    sim' <- ok_ "lend" (act h.sim h.sim.cast.curator (PCuratorAllocate idle))
+    pure h with sim = sim'
+
+-- | Post 2 x assets hour atoms (worth 2 x assets at price36 = 1e36), refresh the price,
+-- try to borrow `assets` (stored tSA - tBA, as the handler reads it).
+borrowB : Int -> H -> Script H
+borrowB b h = do
+  let m = h.sim.state.market
+      assets = bpsOf (m.tSA - m.tBA) b
+  if assets == 0.0 then pure h else do
+    let sim = h.sim
+        b1 = sim.cast.borrower1
+        lot = PledgedLot with
+          receiptId = "inv-r"
+          passportId = "P-1"
+          sku = sim.params.sku
+          hours = atomsToHours (assets * 2.0)
+          expiry = sim.params.maturity
+          bailmentHash = "demo-bailment"
+          custodian = sim.cast.curator
+          compliance = sim.cast.curator
+    sim1 <- ok_ "post" (act sim b1 (PPostCollateral [ReceiptIn b1 lot]))
+    -- the price refresh stands even when the borrow fails
+    let sim2 = priceAt 10000 sim1
+    (sim3, _) <- tryOp sim2 (act sim2 b1 (PBorrow assets (Some assets)))
+    pure h with sim = sim3
+
+repayB : Int -> H -> Script H
+repayB b h = do
+  let assets = bpsOf (debt h.sim h.sim.cast.borrower1) b
+  if assets == 0.0 then pure h else do
+    sim' <- ok_ "repay" (act h.sim h.sim.cast.borrower1 (PRepay assets))
+    pure h with sim = sim'
+
+crashB : Int -> H -> Script H
+crashB keepBps h = do
+  let b1 = h.sim.cast.borrower1
+      pos = positionOf h.sim b1
+  if pos.collateral == 0.0 || debt h.sim b1 == 0.0 then pure h else do
+    let sim1 = priceAt keepBps h.sim
+    case healthy sim1.params sim1.state.market pos (quoteOf sim1) sim1.now of
+      Right True -> pure h with sim = priceAt 10000 sim1
+      Left rej -> abort ("crash: no price " <> rej.errorId)
+      Right False -> do
+        sim2 <- ok_ "liquidate"
+                  (actOn sim1 (Some sim1.cast.liquidator) b1 (PLiquidate pos.collateral (debt sim1 b1)))
+        let sim3 = priceAt 10000 sim2
+        pure h with
+          sim = sim3
+          losses = h.losses + 1
+          seniorLosses = h.seniorLosses + (if firstLossClaim sim3 == 0.0 then 1 else 0)
+
+settleB : H -> Script H
+settleB h = do
+  sim' <- ok_ "settle" (act h.sim h.sim.cast.anyone PSettle)
+  pure h with sim = sim'
+
+collectFees : Int -> H -> Script H
+collectFees b h = do
+  let shares = bpsOf h.sim.state.vault.curatorFeeShares b
+  if shares == 0.0 then pure h else do
+    (sim', _) <- tryOp h.sim (act h.sim h.sim.cast.anyone (PCollectCuratorFees shares))
+    pure h with sim = sim'
+
+clearWorthless : H -> Script H
+clearWorthless h =
+  if firstLossClaim h.sim /= 0.0 then pure h else do
+    sim' <- ok_ "clearWorthless" (act h.sim h.sim.cast.anyone PClearWorthless)
+    pure h with sim = sim'
+
+-- | One handler call inside `_watched`: a senior price drop while first-loss capital
+-- survives (worth more than 2 atoms across the shares that stayed) is counted.
+callH : H -> InvCall -> Script H
+callH h c = do
+  let before = seniorProbe h.sim
+      held = h.sim.state.vault.seniorSupply
+  h1 <- case c.name of
+    "seniorIn" -> seniorIn c.who (intToAtom c.extra) h
+    "seniorOut" -> seniorOut c.who c.bps h
+    "firstLossIn" -> firstLossIn c.who (intToAtom c.extra) h
+    "firstLossOut" -> firstLossOut c.who c.bps h
+    "lend" -> lend c.bps h
+    "borrow" -> borrowB c.bps h
+    "repay" -> repayB c.bps h
+    "pass" -> pure h with sim = warp c.extra h.sim
+    "crash" -> crashB c.extra h
+    "settle" -> settleB h
+    "collectFees" -> collectFees c.bps h
+    "clearWorthless" -> clearWorthless h
+    other -> abort ("unknown handler call " <> other)
+  let after = seniorProbe h1.sim
+      stayed = min held h1.sim.state.vault.seniorSupply
+      dropped = after < before && firstLossClaim h1.sim /= 0.0
+                  && mulDivFloor (before - after) stayed 1000000000000000000000000.0 > 2.0
+  pure (if dropped then h1 with seniorPriceDrops = h1.seniorPriceDrops + 1 else h1)
+
+-- ---------------------------------------------------------------------------------------
+-- The six invariants
+-- ---------------------------------------------------------------------------------------
+
+-- | `restart()` on a copy: clear a wiped-out tranche, deposit 1,000; it must keep its value.
+restartKeepsValue : H -> Script Bool
+restartKeepsValue h =
+  if firstLossClaim h.sim /= 0.0 then pure True else do
+    let j = h.sim.cast.junior1
+    sim1 <- ok_ "restart: clear" (act h.sim h.sim.cast.anyone PClearWorthless)
+    sim2 <- ok_ "restart: deposit" (act sim1 j (PFirstLossDeposit (usd 1000.0)))
+    pure (flValue sim2 j + 2.0 >= usd 1000.0)
+
+-- | `unwind()` on a copy: repay everything, settle, every holder redeems, fees collected.
+unwind : H -> Script Sim
+unwind h = do
+  let sim = h.sim
+      b1 = sim.cast.borrower1
+      d = debt sim b1
+  sim1 <- if d > 0.0 then ok_ "unwind: repay" (act sim b1 (PRepay d)) else pure sim
+  sim2 <- ok_ "unwind: settle" (act sim1 sim.cast.anyone PSettle)
+  let redeemAll s i = do
+        let a = seniorOf sim.cast i
+            j = juniorOf sim.cast i
+            sh = seniorShares s a
+        s1 <- if sh > 0.0 then ok_ "unwind: senior" (act s a (PSeniorRedeem sh (seniorHoldings s a))) else pure s
+        let fl = flShares s1 j
+        if fl > 0.0 then ok_ "unwind: first-loss" (act s1 j (PFirstLossRedeem fl (flHoldings s1 j))) else pure s1
+  sim3 <- redeemAll sim2 0
+  sim4 <- redeemAll sim3 1
+  let fees = sim4.state.vault.curatorFeeShares
+  if fees > 0.0 then ok_ "unwind: fees" (act sim4 sim.cast.anyone (PCollectCuratorFees fees)) else pure sim4
+
+-- | The invariants whose numbers are listed in `sel` (1..6); aborts with the name of the
+-- first that fails. `checkInvariants` checks all six. Each check runs only when selected,
+-- so the per-invariant tests (`t_inv_01`..`t_inv_06`) pay only for their own probe.
+checkSelected : [Int] -> Text -> H -> Script ()
+checkSelected sel label h = do
+  let sim = h.sim
+      w = wf sim
+      bad name = abort (label <> ": invariant " <> name <> " failed")
+      on : Int -> Script () -> Script ()
+      on n check' = when (n `elem` sel) check'
+  -- T-INV-01
+  on 1 $ unless (w.senior + w.firstLoss == w.pool) (bad "theTranchesAddUpToThePool")
+  -- T-INV-02
+  on 2 do
+    twin <- ok_ "twin settle" (act sim sim.cast.anyone PSettle)
+    let w2 = wf twin
+        moved = abs (seniorProbe twin - seniorProbe sim)
+    unless (abs (w2.senior - w.senior) <= 3.0 && abs (w2.firstLoss - w.firstLoss) <= 3.0
+            && mulDivFloor moved twin.state.vault.seniorSupply 1000000000000000000000000.0 <= 3.0)
+      (bad "settlingMovesNoOnesMoney")
+  -- T-INV-03
+  on 3 $ unless (h.seniorPriceDrops == 0) (bad "seniorsAreProtectedWhileFirstLossLasts")
+  -- T-INV-04
+  on 4 do
+    let supply = sim.state.vault.seniorSupply
+        price = seniorProbe sim
+        hur = hurdle sim.params sim.state.vault sim.now
+    when (firstLossClaim sim /= 0.0 && supply /= 0.0 && price > hur
+          && mulDivFloor (price - hur) supply 1000000000000000000000000.0 > 2.0)
+      (bad "seniorsStopAtTheirHurdle")
+  -- T-INV-05
+  on 5 do
+    restarted <- restartKeepsValue h
+    unless restarted (bad "aWipedOutTrancheCanAlwaysRestart")
+  -- T-INV-06
+  on 6 do
+    out <- unwind h
+    unless (out.state.vault.seniorSupply == 0.0 && out.state.vault.flSupply == 0.0) (bad "everyoneCanGetOut")
+
+-- | All six invariants; aborts with the name of the first that fails.
+checkInvariants : Text -> H -> Script ()
+checkInvariants = checkSelected [1 .. 6]
+
+-- | Replay one frozen run, checking every invariant after every call, then compare the
+-- final pool with the Python reference.
+replay : InvSeq -> Script ()
+replay sq = do
+  cast <- allocateCast
+  replayWith [1 .. 6] cast sq
+
+-- | `replay` checking only the invariants in `sel`, with an already allocated cast (the
+-- runs are pure values, so one cast serves any number of replays in one script).
+replayWith : [Int] -> Cast -> InvSeq -> Script ()
+replayWith sel cast sq = do
+  let h0 = newHandler cast
+  checkSelected sel ("seed " <> show sq.seed <> " start") h0
+  (h, _) <- foldlA
+    (\(h, i) c -> do
+        h1 <- callH h c
+        checkSelected sel ("seed " <> show sq.seed <> " call " <> show i <> " (" <> c.name <> ")") h1
+        pure (h1, i + 1))
+    (h0, 0) sq.calls
+  let f = sq.final
+      sim = h.sim
+      w = wf sim
+      v = sim.state.vault
+      m = sim.state.market
+      lbl t = "seed " <> show sq.seed <> ": " <> t <> " == Python"
+  check (lbl "elapsed") (toSecondsSinceStart sim.now == f.elapsed)
+  assertAtoms (lbl "pool") (intToAtom f.pool) w.pool
+  assertAtoms (lbl "senior") (intToAtom f.senior) w.senior
+  assertAtoms (lbl "firstLoss") (intToAtom f.firstLoss) w.firstLoss
+  check (lbl "flGeneration") (v.flGeneration == f.flGeneration)
+  assertAtoms (lbl "tSA") (intToAtom f.tSA) m.tSA
+  assertAtoms (lbl "tBA") (intToAtom f.tBA) m.tBA
+  assertAtoms (lbl "badDebtTotal") (intToAtom f.badDebt) m.badDebtTotal
+  check (lbl "losses") (h.losses == f.losses)
+  check (lbl "seniorLosses") (h.seniorLosses == f.seniorLosses)
+  check (lbl "seniorExits") (h.seniorExits == f.seniorExits)
+  check (lbl "firstLossExits") (h.firstLossExits == f.firstLossExits)
+
+-- | Seconds since `start`.
+toSecondsSinceStart : Time -> Int
+toSecondsSinceStart t = toSeconds t - toSeconds start
+
+-- ---------------------------------------------------------------------------------------
+-- Tests
+-- ---------------------------------------------------------------------------------------
+
+replaySeed : Int -> Script ()
+replaySeed i = case filter (\sq -> sq.seed == i) invSeqs of
+  [sq] -> replay sq
+  _ -> abort ("no frozen sequence " <> show i)
+
+t_inv_seq0_allInvariantsAfterEveryCall : Script ()
+t_inv_seq0_allInvariantsAfterEveryCall = replaySeed 0
+
+t_inv_seq1_allInvariantsAfterEveryCall : Script ()
+t_inv_seq1_allInvariantsAfterEveryCall = replaySeed 1
+
+t_inv_seq2_allInvariantsAfterEveryCall : Script ()
+t_inv_seq2_allInvariantsAfterEveryCall = replaySeed 2
+
+t_inv_seq3_allInvariantsAfterEveryCall : Script ()
+t_inv_seq3_allInvariantsAfterEveryCall = replaySeed 3
+
+t_inv_seq4_allInvariantsAfterEveryCall : Script ()
+t_inv_seq4_allInvariantsAfterEveryCall = replaySeed 4
+
+t_inv_seq5_allInvariantsAfterEveryCall : Script ()
+t_inv_seq5_allInvariantsAfterEveryCall = replaySeed 5
+
+t_inv_seq6_allInvariantsAfterEveryCall : Script ()
+t_inv_seq6_allInvariantsAfterEveryCall = replaySeed 6
+
+t_inv_seq7_allInvariantsAfterEveryCall : Script ()
+t_inv_seq7_allInvariantsAfterEveryCall = replaySeed 7
+
+-- | The c.2 tests T-INV-01..06 by name: ONE invariant, checked after every handler call of
+-- all eight frozen runs (each run is also compared with the Python reference at its end).
+-- `t_inv_seqN` above check all six invariants together, one run each.
+invariantOnAllRuns : Int -> Script ()
+invariantOnAllRuns n = do
+  cast <- allocateCast
+  forA_ invSeqs (replayWith [n] cast)
+
+t_inv_01_theTranchesAddUpToThePool : Script ()
+t_inv_01_theTranchesAddUpToThePool = invariantOnAllRuns 1
+
+t_inv_02_settlingMovesNoOnesMoney : Script ()
+t_inv_02_settlingMovesNoOnesMoney = invariantOnAllRuns 2
+
+t_inv_03_seniorsAreProtectedWhileFirstLossLasts : Script ()
+t_inv_03_seniorsAreProtectedWhileFirstLossLasts = invariantOnAllRuns 3
+
+t_inv_04_seniorsStopAtTheirHurdle : Script ()
+t_inv_04_seniorsStopAtTheirHurdle = invariantOnAllRuns 4
+
+t_inv_05_aWipedOutTrancheCanAlwaysRestart : Script ()
+t_inv_05_aWipedOutTrancheCanAlwaysRestart = invariantOnAllRuns 5
+
+t_inv_06_everyoneCanGetOut : Script ()
+t_inv_06_everyoneCanGetOut = invariantOnAllRuns 6
+
+-- | T-INV-07: deposit 5,000 senior; three times: 1,000 first-loss, lend all, borrow all,
+-- crash to 5%, repay all, clear. Each cycle wipes the tranche out; each restart works.
+t_inv_07_repeatedWipeOutsNeverBlockNewCapital : Script ()
+t_inv_07_repeatedWipeOutsNeverBlockNewCapital = do
+  cast <- allocateCast
+  h0 <- seniorIn 0 (usd 5000.0) (newHandler cast)
+  h <- foldlA
+    (\h cycle -> do
+        h1 <- firstLossIn 0 (usd 1000.0) h
+        h2 <- lend 10000 h1
+        h3 <- borrowB 10000 h2
+        h4 <- crashB 500 h3
+        h5 <- repayB 10000 h4
+        check ("cycle " <> show cycle <> ": wiped out") (firstLossClaim h5.sim == 0.0)
+        h6 <- clearWorthless h5
+        check ("cycle " <> show cycle <> ": and cleared") (h6.sim.state.vault.flSupply == 0.0)
+        checkInvariants ("cycle " <> show cycle) h6
+        pure h6)
+    h0 [1, 2, 3]
+  check "flGeneration == 3" (h.sim.state.vault.flGeneration == 3)
+  let w = wf h.sim
+      f = wipeoutFinal
+  check "elapsed == Python" (toSecondsSinceStart h.sim.now == f.elapsed)
+  assertAtoms "pool == Python" (intToAtom f.pool) w.pool
+  assertAtoms "senior == Python" (intToAtom f.senior) w.senior
+  assertAtoms "badDebtTotal == Python" (intToAtom f.badDebt) h.sim.state.market.badDebtTotal
+  check "losses == Python" (h.losses == f.losses && h.seniorLosses == f.seniorLosses)
+  -- and new capital still gets in at par
+  h7 <- firstLossIn 0 (usd 1000.0) h
+  assertNear "a fourth tranche at par" 2.0 (usd 1000.0) (flValue h7.sim cast.junior1)
+
+-- ---------------------------------------------------------------------------------------
+-- Frozen runs (generated from the Python reference: seeds 0..7, oracle "feed", 64 effective
+-- actions, exactly as trace_inv_<seed> is built)
+-- ---------------------------------------------------------------------------------------
+
+invSeqs : [InvSeq]
+invSeqs =
+  [  InvSeq with
+    seed = 0
+    calls = [InvCall "repay" 1 664 0, InvCall "lend" 1 6635 0, InvCall "lend" 1 5867 0, InvCall "settle" 0 8269 0, InvCall "firstLossIn" 1 2290 812538590, InvCall "seniorOut" 1 8726 0, InvCall "clearWorthless" 0 5082 0, InvCall "seniorOut" 0 5410 0, InvCall "pass" 0 5797 7287794, InvCall "borrow" 0 9053 0, InvCall "pass" 1 8542 4373935, InvCall "seniorIn" 0 1529 4300875653, InvCall "pass" 1 3997 5459623, InvCall "clearWorthless" 0 3131 0, InvCall "settle" 0 3910 0, InvCall "firstLossIn" 1 1495 87378036, InvCall "borrow" 1 1787 0, InvCall "lend" 1 2045 0, InvCall "crash" 1 8853 3829, InvCall "settle" 1 7291 0, InvCall "seniorOut" 1 5195 0, InvCall "settle" 0 4757 0, InvCall "firstLossIn" 0 3060 36403863, InvCall "settle" 1 7808 0, InvCall "seniorOut" 0 2134 0, InvCall "firstLossIn" 0 1315 965406045, InvCall "clearWorthless" 1 8595 0, InvCall "lend" 0 3526 0, InvCall "collectFees" 1 9498 0, InvCall "lend" 1 8072 0, InvCall "collectFees" 1 1350 0, InvCall "borrow" 0 7970 0, InvCall "settle" 1 3120 0, InvCall "firstLossOut" 0 4441 0, InvCall "seniorOut" 0 6096 0, InvCall "firstLossIn" 1 6982 877080016, InvCall "seniorIn" 0 2398 940625287, InvCall "settle" 0 438 0, InvCall "seniorOut" 0 9935 0, InvCall "settle" 0 6410 0, InvCall "seniorOut" 1 1902 0, InvCall "seniorIn" 0 3189 533125690, InvCall "firstLossOut" 0 374 0, InvCall "crash" 1 1663 4758, InvCall "seniorOut" 0 1180 0, InvCall "collectFees" 1 5740 0, InvCall "repay" 0 1001 0, InvCall "crash" 1 646 2153, InvCall "clearWorthless" 1 3267 0, InvCall "lend" 1 7705 0, InvCall "settle" 0 3333 0, InvCall "seniorIn" 0 2654 1077693935, InvCall "settle" 1 2865 0, InvCall "seniorIn" 1 6716 3941680286, InvCall "collectFees" 1 6368 0, InvCall "collectFees" 1 2514 0, InvCall "crash" 0 7504 1795, InvCall "borrow" 0 8919 0, InvCall "lend" 0 3935 0, InvCall "pass" 1 9997 4833389, InvCall "collectFees" 1 9672 0, InvCall "collectFees" 0 5084 0, InvCall "repay" 1 1323 0, InvCall "seniorIn" 0 5479 688537412, InvCall "firstLossOut" 1 6204 0, InvCall "clearWorthless" 1 517 0, InvCall "repay" 1 767 0, InvCall "firstLossIn" 1 1047 279342784, InvCall "clearWorthless" 0 7314 0, InvCall "crash" 1 9199 501, InvCall "seniorIn" 1 5341 2006286885, InvCall "repay" 0 8988 0, InvCall "collectFees" 0 2139 0, InvCall "seniorIn" 1 6841 1358970475, InvCall "firstLossOut" 0 39 0, InvCall "collectFees" 0 3121 0, InvCall "seniorOut" 0 4955 0, InvCall "lend" 0 1642 0, InvCall "pass" 1 1333 370106, InvCall "lend" 1 1897 0, InvCall "lend" 0 8534 0, InvCall "collectFees" 1 1886 0, InvCall "firstLossIn" 1 305 46416709, InvCall "seniorIn" 0 4255 2399119636, InvCall "borrow" 0 9955 0, InvCall "collectFees" 1 7515 0, InvCall "collectFees" 1 6103 0, InvCall "crash" 0 3406 6653, InvCall "settle" 1 146 0, InvCall "firstLossIn" 0 4447 358994529, InvCall "borrow" 1 1536 0]
+    final = InvFinal 22324852 11515337523 11109926285 405411238 0 8264162536 1269375365 4210820626 3 1 3 4 76
+  ,  InvSeq with
+    seed = 1
+    calls = [InvCall "firstLossIn" 0 4180 127614242, InvCall "pass" 1 7738 6372486, InvCall "firstLossOut" 0 7994 0, InvCall "seniorIn" 1 7091 3295916953, InvCall "clearWorthless" 1 4364 0, InvCall "clearWorthless" 0 9686 0, InvCall "seniorOut" 1 502 0, InvCall "seniorIn" 0 8871 4335502207, InvCall "repay" 0 6916 0, InvCall "clearWorthless" 0 8645 0, InvCall "firstLossOut" 1 8124 0, InvCall "crash" 0 5664 4282, InvCall "collectFees" 0 7531 0, InvCall "lend" 0 6819 0, InvCall "crash" 0 3046 5356, InvCall "seniorOut" 1 8206 0, InvCall "repay" 0 4971 0, InvCall "lend" 1 8279 0, InvCall "repay" 0 7869 0, InvCall "firstLossOut" 1 6789 0, InvCall "collectFees" 0 6015 0, InvCall "crash" 1 1417 7691, InvCall "collectFees" 0 2683 0, InvCall "crash" 1 6071 8523, InvCall "clearWorthless" 0 7690 0, InvCall "seniorIn" 1 9719 2484246605, InvCall "collectFees" 0 2763 0, InvCall "crash" 0 202 3768, InvCall "crash" 0 6627 8917, InvCall "borrow" 1 7523 0, InvCall "lend" 0 6287 0, InvCall "clearWorthless" 0 8499 0, InvCall "crash" 0 6982 1419, InvCall "pass" 1 9339 9304908, InvCall "firstLossOut" 1 7946 0, InvCall "borrow" 1 5671 0, InvCall "seniorIn" 1 7507 2577358404, InvCall "firstLossOut" 0 9024 0, InvCall "settle" 0 1501 0, InvCall "crash" 1 532 1654, InvCall "seniorOut" 0 7422 0, InvCall "seniorIn" 1 4089 1154807478, InvCall "settle" 0 5644 0, InvCall "lend" 0 2744 0, InvCall "firstLossIn" 1 8641 181544260, InvCall "collectFees" 1 4825 0, InvCall "pass" 1 8135 7952158, InvCall "seniorOut" 0 5112 0, InvCall "repay" 1 6897 0, InvCall "firstLossOut" 1 1782 0, InvCall "lend" 0 9923 0, InvCall "repay" 0 3693 0, InvCall "seniorIn" 1 2400 4447691515, InvCall "firstLossIn" 1 8296 729185719, InvCall "repay" 0 8464 0, InvCall "pass" 0 8584 518665, InvCall "repay" 1 6985 0, InvCall "seniorIn" 1 2060 4158113076, InvCall "seniorIn" 1 1159 3688291312, InvCall "lend" 1 2593 0, InvCall "repay" 1 2137 0, InvCall "seniorIn" 0 9677 3520356806, InvCall "settle" 1 2811 0, InvCall "clearWorthless" 0 6193 0, InvCall "firstLossOut" 1 1623 0, InvCall "firstLossOut" 1 9690 0, InvCall "firstLossOut" 1 1711 0, InvCall "collectFees" 1 4851 0, InvCall "crash" 1 282 5830, InvCall "settle" 1 4610 0, InvCall "seniorIn" 0 3291 3684092269, InvCall "settle" 0 5556 0, InvCall "repay" 0 4367 0, InvCall "collectFees" 0 6214 0, InvCall "crash" 1 8755 8438, InvCall "crash" 0 1071 1161, InvCall "seniorOut" 0 2781 0, InvCall "firstLossIn" 0 4392 816094797, InvCall "borrow" 1 6032 0, InvCall "borrow" 1 1867 0, InvCall "lend" 0 9896 0, InvCall "clearWorthless" 1 2218 0, InvCall "settle" 0 5255 0, InvCall "seniorIn" 1 1200 4928737882, InvCall "firstLossIn" 1 1880 661550973, InvCall "settle" 1 1256 0, InvCall "settle" 0 9273 0, InvCall "seniorOut" 1 5979 0, InvCall "lend" 0 7501 0, InvCall "lend" 0 750 0, InvCall "lend" 0 239 0, InvCall "seniorOut" 1 1886 0, InvCall "seniorIn" 0 3927 2521256214, InvCall "firstLossIn" 0 7388 180726594, InvCall "collectFees" 0 2605 0, InvCall "clearWorthless" 0 7129 0, InvCall "repay" 1 9015 0, InvCall "lend" 1 5153 0, InvCall "seniorOut" 0 5201 0, InvCall "seniorIn" 0 173 3976437515, InvCall "clearWorthless" 1 7371 0, InvCall "repay" 1 6530 0, InvCall "seniorOut" 0 5200 0, InvCall "settle" 1 1825 0, InvCall "lend" 0 8896 0, InvCall "clearWorthless" 1 5830 0, InvCall "lend" 0 8874 0, InvCall "firstLossOut" 1 3264 0, InvCall "firstLossOut" 1 1334 0, InvCall "lend" 0 7339 0, InvCall "seniorOut" 1 3727 0, InvCall "repay" 1 673 0, InvCall "borrow" 0 5190 0, InvCall "settle" 1 4028 0]
+    final = InvFinal 24148221 9617593925 8223560504 1394033421 0 9617593925 5079867363 4258426578 2 2 10 8 76
+  ,  InvSeq with
+    seed = 2
+    calls = [InvCall "seniorIn" 0 1391 3668190760, InvCall "lend" 0 9942 0, InvCall "seniorIn" 0 7057 2743213519, InvCall "clearWorthless" 1 8916 0, InvCall "pass" 1 589 464048, InvCall "borrow" 1 5218 0, InvCall "repay" 1 8614 0, InvCall "firstLossIn" 0 3869 248607736, InvCall "seniorIn" 0 5328 746558046, InvCall "crash" 1 8418 3479, InvCall "pass" 1 8608 6114793, InvCall "settle" 1 5930 0, InvCall "pass" 0 6552 7744719, InvCall "collectFees" 0 8029 0, InvCall "lend" 1 8206 0, InvCall "crash" 1 7450 8053, InvCall "borrow" 1 7973 0, InvCall "collectFees" 0 5320 0, InvCall "clearWorthless" 0 4394 0, InvCall "pass" 1 4970 8463491, InvCall "crash" 1 5110 3904, InvCall "pass" 1 1235 5732330, InvCall "clearWorthless" 0 3136 0, InvCall "clearWorthless" 0 963 0, InvCall "settle" 0 4475 0, InvCall "settle" 0 1742 0, InvCall "crash" 0 4356 4511, InvCall "firstLossOut" 0 6930 0, InvCall "clearWorthless" 0 931 0, InvCall "borrow" 1 2817 0, InvCall "firstLossOut" 0 1359 0, InvCall "seniorOut" 0 416 0, InvCall "seniorIn" 0 6113 1099180442, InvCall "firstLossIn" 0 8571 743487567, InvCall "seniorIn" 1 9658 4481342366, InvCall "firstLossOut" 0 595 0, InvCall "seniorIn" 1 1854 1229475045, InvCall "pass" 0 5053 7530752, InvCall "crash" 0 4325 7083, InvCall "settle" 0 7747 0, InvCall "firstLossOut" 0 5183 0, InvCall "seniorOut" 0 7338 0, InvCall "firstLossIn" 1 7978 553765188, InvCall "borrow" 0 5588 0, InvCall "lend" 1 9930 0, InvCall "repay" 0 9142 0, InvCall "firstLossIn" 0 4145 37030746, InvCall "firstLossIn" 0 2797 103941713, InvCall "pass" 0 8328 530426, InvCall "firstLossOut" 0 7286 0, InvCall "seniorOut" 1 1318 0, InvCall "settle" 0 5896 0, InvCall "lend" 1 4567 0, InvCall "crash" 0 2476 1081, InvCall "repay" 1 2626 0, InvCall "seniorOut" 0 3947 0, InvCall "seniorOut" 0 325 0, InvCall "firstLossIn" 0 1724 234381689, InvCall "seniorIn" 1 7437 2757332870, InvCall "firstLossOut" 0 7107 0, InvCall "repay" 0 9521 0, InvCall "settle" 0 6849 0, InvCall "crash" 0 1537 8361, InvCall "borrow" 0 8507 0, InvCall "seniorOut" 1 4745 0, InvCall "clearWorthless" 1 5051 0, InvCall "seniorIn" 1 1658 452042504, InvCall "firstLossOut" 0 7397 0, InvCall "seniorIn" 1 7961 1991029416, InvCall "settle" 0 88 0, InvCall "lend" 0 6110 0, InvCall "lend" 0 3591 0, InvCall "pass" 0 1897 9592663, InvCall "borrow" 1 7590 0, InvCall "firstLossIn" 1 6473 954151684, InvCall "seniorOut" 1 1996 0, InvCall "seniorOut" 0 5481 0, InvCall "collectFees" 1 3474 0]
+    final = InvFinal 46173230 8124856548 6589524443 1535332105 4 7915997106 7467309669 717373659 2 1 7 5 81
+  ,  InvSeq with
+    seed = 3
+    calls = [InvCall "firstLossOut" 0 6062 0, InvCall "settle" 1 9517 0, InvCall "seniorOut" 0 7688 0, InvCall "lend" 0 3142 0, InvCall "clearWorthless" 1 8864 0, InvCall "crash" 1 6507 2967, InvCall "firstLossOut" 0 8572 0, InvCall "repay" 0 1050 0, InvCall "firstLossIn" 0 4936 838600758, InvCall "seniorIn" 1 7746 1834671387, InvCall "clearWorthless" 1 2198 0, InvCall "borrow" 0 588 0, InvCall "firstLossIn" 1 3556 278005231, InvCall "collectFees" 1 4933 0, InvCall "repay" 1 9405 0, InvCall "borrow" 1 9573 0, InvCall "firstLossOut" 1 470 0, InvCall "lend" 0 5348 0, InvCall "crash" 0 3460 4875, InvCall "lend" 0 1040 0, InvCall "pass" 1 1451 5776307, InvCall "seniorOut" 1 2471 0, InvCall "seniorIn" 1 6999 3302936022, InvCall "seniorOut" 0 9913 0, InvCall "settle" 0 6190 0, InvCall "clearWorthless" 1 9026 0, InvCall "lend" 0 591 0, InvCall "lend" 0 1262 0, InvCall "seniorOut" 0 3234 0, InvCall "repay" 1 4316 0, InvCall "firstLossIn" 0 5568 337972955, InvCall "borrow" 0 6190 0, InvCall "repay" 1 8521 0, InvCall "repay" 0 8308 0, InvCall "lend" 1 3894 0, InvCall "lend" 1 4231 0, InvCall "crash" 1 8986 6052, InvCall "seniorIn" 1 9503 1353383821, InvCall "repay" 0 985 0, InvCall "collectFees" 1 7640 0, InvCall "borrow" 1 9976 0, InvCall "clearWorthless" 1 8021 0, InvCall "seniorIn" 0 349 4138365966, InvCall "lend" 1 4893 0, InvCall "settle" 1 2907 0, InvCall "borrow" 0 5123 0, InvCall "borrow" 1 4922 0, InvCall "repay" 0 442 0, InvCall "settle" 0 5080 0, InvCall "crash" 0 4414 4410, InvCall "borrow" 0 7131 0, InvCall "collectFees" 0 1669 0, InvCall "settle" 1 5469 0, InvCall "collectFees" 0 7184 0, InvCall "firstLossIn" 0 5517 797791469, InvCall "collectFees" 0 9313 0, InvCall "pass" 1 3687 2032289, InvCall "seniorIn" 0 5164 1197544146, InvCall "collectFees" 0 5658 0, InvCall "settle" 0 6903 0, InvCall "lend" 1 7614 0, InvCall "borrow" 1 4758 0, InvCall "repay" 1 583 0, InvCall "repay" 0 3270 0, InvCall "seniorIn" 1 8359 954872465, InvCall "clearWorthless" 1 8504 0, InvCall "lend" 1 3727 0, InvCall "seniorOut" 1 1967 0, InvCall "firstLossOut" 0 576 0, InvCall "clearWorthless" 0 7044 0, InvCall "settle" 0 216 0, InvCall "pass" 0 2816 8445679, InvCall "lend" 0 326 0, InvCall "crash" 1 873 2361, InvCall "borrow" 0 4137 0, InvCall "crash" 1 1006 6264, InvCall "firstLossOut" 0 2003 0, InvCall "crash" 0 2807 4423, InvCall "lend" 0 123 0, InvCall "pass" 1 819 4556886, InvCall "firstLossOut" 1 8639 0, InvCall "crash" 1 836 8247, InvCall "borrow" 0 899 0, InvCall "firstLossIn" 0 2042 54508108, InvCall "seniorOut" 1 541 0, InvCall "clearWorthless" 0 8445 0, InvCall "crash" 1 5176 3072, InvCall "borrow" 0 5756 0, InvCall "repay" 1 9612 0, InvCall "lend" 1 4341 0, InvCall "firstLossOut" 1 7024 0, InvCall "seniorOut" 0 9102 0, InvCall "seniorIn" 1 1310 2435104671, InvCall "seniorIn" 1 7551 3441959913, InvCall "settle" 1 870 0]
+    final = InvFinal 20811170 11668062930 11668062930 0 1 5790998346 237519464 2413179044 4 3 4 5 85
+  ,  InvSeq with
+    seed = 4
+    calls = [InvCall "firstLossOut" 1 1691 0, InvCall "clearWorthless" 1 7846 0, InvCall "firstLossIn" 0 1090 22278532, InvCall "repay" 1 965 0, InvCall "firstLossOut" 1 4534 0, InvCall "firstLossIn" 0 4289 231210706, InvCall "seniorIn" 1 4453 831799655, InvCall "lend" 1 6102 0, InvCall "seniorOut" 1 6356 0, InvCall "crash" 0 2913 4552, InvCall "pass" 1 1464 9191455, InvCall "lend" 0 4784 0, InvCall "settle" 1 8330 0, InvCall "firstLossOut" 1 6943 0, InvCall "settle" 1 7063 0, InvCall "pass" 0 3822 5122523, InvCall "lend" 0 1329 0, InvCall "seniorIn" 1 4595 2784130571, InvCall "clearWorthless" 1 2377 0, InvCall "collectFees" 0 1089 0, InvCall "repay" 0 7228 0, InvCall "lend" 0 5830 0, InvCall "repay" 1 9151 0, InvCall "firstLossOut" 1 1655 0, InvCall "seniorIn" 0 4547 1020699006, InvCall "borrow" 0 4767 0, InvCall "pass" 0 702 5994476, InvCall "clearWorthless" 0 4681 0, InvCall "clearWorthless" 1 298 0, InvCall "borrow" 1 5271 0, InvCall "firstLossIn" 1 1274 316046862, InvCall "settle" 0 7277 0, InvCall "lend" 0 4097 0, InvCall "repay" 0 5429 0, InvCall "settle" 0 5953 0, InvCall "seniorIn" 1 2779 3455652977, InvCall "lend" 0 7198 0, InvCall "firstLossOut" 1 3407 0, InvCall "seniorOut" 0 1020 0, InvCall "seniorIn" 0 9758 4938668487, InvCall "seniorIn" 1 9547 1070698752, InvCall "seniorIn" 0 8672 4282677608, InvCall "collectFees" 0 7828 0, InvCall "firstLossOut" 0 7190 0, InvCall "repay" 1 605 0, InvCall "firstLossOut" 1 7267 0, InvCall "firstLossOut" 1 3535 0, InvCall "pass" 0 519 621101, InvCall "lend" 1 3972 0, InvCall "crash" 0 3793 7334, InvCall "lend" 0 5326 0, InvCall "seniorIn" 1 9263 4797860017, InvCall "settle" 1 664 0, InvCall "pass" 1 1523 7219607, InvCall "firstLossOut" 0 5515 0, InvCall "lend" 1 5162 0, InvCall "repay" 0 4396 0, InvCall "borrow" 1 8133 0, InvCall "seniorOut" 1 3134 0, InvCall "seniorIn" 1 2092 3678836127, InvCall "firstLossIn" 1 9326 508002922, InvCall "clearWorthless" 1 6398 0, InvCall "firstLossOut" 0 3461 0, InvCall "firstLossIn" 0 9995 942052660, InvCall "lend" 0 6485 0, InvCall "repay" 0 9022 0, InvCall "seniorIn" 0 2653 2261907914, InvCall "seniorIn" 0 561 485972553, InvCall "crash" 1 9964 2773, InvCall "seniorIn" 1 1306 46317369, InvCall "borrow" 0 1395 0, InvCall "crash" 1 6245 3864, InvCall "lend" 1 3829 0, InvCall "pass" 1 1559 1298704, InvCall "seniorOut" 1 8397 0, InvCall "repay" 1 7279 0, InvCall "seniorOut" 0 4953 0, InvCall "pass" 1 1937 9370171, InvCall "firstLossIn" 1 2668 190355383, InvCall "clearWorthless" 0 5351 0, InvCall "pass" 1 4238 9094553, InvCall "seniorIn" 0 92 2784586850, InvCall "seniorOut" 0 7971 0, InvCall "clearWorthless" 1 8624 0, InvCall "seniorOut" 0 6737 0, InvCall "lend" 1 3756 0, InvCall "firstLossIn" 0 868 655483095, InvCall "borrow" 1 9312 0, InvCall "lend" 1 7243 0, InvCall "repay" 0 4124 0]
+    final = InvFinal 47912595 4971588544 2617987906 2353600638 1 4790871855 2413438699 0 0 0 7 6 76
+  ,  InvSeq with
+    seed = 5
+    calls = [InvCall "settle" 1 5875 0, InvCall "clearWorthless" 0 7629 0, InvCall "firstLossOut" 0 2570 0, InvCall "seniorOut" 1 7686 0, InvCall "firstLossOut" 1 8909 0, InvCall "seniorOut" 0 215 0, InvCall "clearWorthless" 0 6688 0, InvCall "lend" 0 6381 0, InvCall "firstLossIn" 0 2274 664493191, InvCall "settle" 1 2076 0, InvCall "firstLossIn" 0 88 225902078, InvCall "firstLossOut" 0 2728 0, InvCall "lend" 1 3259 0, InvCall "crash" 0 2977 3725, InvCall "repay" 1 354 0, InvCall "borrow" 1 2720 0, InvCall "firstLossIn" 1 1068 357326042, InvCall "lend" 0 9765 0, InvCall "collectFees" 1 1082 0, InvCall "lend" 1 5015 0, InvCall "pass" 1 3028 8077104, InvCall "pass" 0 934 4301617, InvCall "seniorIn" 1 6624 4373566760, InvCall "repay" 1 6167 0, InvCall "settle" 0 7420 0, InvCall "seniorIn" 0 3220 4807156694, InvCall "firstLossOut" 1 5643 0, InvCall "crash" 1 8597 4610, InvCall "pass" 0 9663 6165824, InvCall "lend" 0 7094 0, InvCall "seniorOut" 0 5583 0, InvCall "crash" 1 2429 6069, InvCall "lend" 0 5120 0, InvCall "collectFees" 1 5017 0, InvCall "firstLossIn" 0 2440 775312853, InvCall "clearWorthless" 1 7927 0, InvCall "firstLossIn" 0 1327 645942178, InvCall "crash" 1 522 4388, InvCall "clearWorthless" 1 4100 0, InvCall "pass" 1 2386 938212, InvCall "collectFees" 0 8087 0, InvCall "borrow" 0 2140 0, InvCall "clearWorthless" 0 6781 0, InvCall "seniorOut" 0 7120 0, InvCall "borrow" 0 963 0, InvCall "repay" 1 2314 0, InvCall "pass" 0 8556 7612738, InvCall "pass" 1 7849 4601153, InvCall "lend" 1 6616 0, InvCall "firstLossIn" 0 6177 883674834, InvCall "crash" 0 8181 6045, InvCall "firstLossIn" 0 8059 293390780, InvCall "crash" 1 1034 6327, InvCall "clearWorthless" 0 5009 0, InvCall "borrow" 1 7958 0, InvCall "lend" 1 5572 0, InvCall "collectFees" 0 9514 0, InvCall "seniorIn" 1 8962 3324089296, InvCall "borrow" 1 7585 0, InvCall "lend" 1 5700 0, InvCall "lend" 1 6693 0, InvCall "borrow" 0 7370 0, InvCall "borrow" 1 8490 0, InvCall "firstLossIn" 0 3255 899314185, InvCall "borrow" 1 4635 0, InvCall "clearWorthless" 0 6827 0, InvCall "firstLossIn" 1 4959 670732605, InvCall "crash" 1 453 3704, InvCall "firstLossIn" 1 2962 236190438, InvCall "collectFees" 0 686 0, InvCall "pass" 0 2716 911968, InvCall "firstLossIn" 0 5200 195934837, InvCall "pass" 0 8984 601834, InvCall "repay" 1 5753 0, InvCall "repay" 0 9670 0, InvCall "firstLossOut" 0 6128 0, InvCall "seniorIn" 1 6642 4090266750, InvCall "repay" 0 8967 0, InvCall "borrow" 0 9011 0, InvCall "settle" 1 1554 0, InvCall "lend" 1 9518 0, InvCall "lend" 1 2117 0, InvCall "repay" 1 9240 0, InvCall "collectFees" 1 7660 0, InvCall "firstLossIn" 0 9764 411970782, InvCall "settle" 1 3263 0, InvCall "firstLossIn" 0 5753 882793616, InvCall "collectFees" 0 6257 0, InvCall "seniorOut" 1 9271 0, InvCall "settle" 0 5333 0, InvCall "collectFees" 1 7033 0]
+    final = InvFinal 33210457 3836005454 1483666313 2352339141 2 3836005454 533259103 3449142525 2 0 3 3 82
+  ,  InvSeq with
+    seed = 6
+    calls = [InvCall "settle" 0 7947 0, InvCall "lend" 0 8 0, InvCall "firstLossIn" 1 6114 343937748, InvCall "seniorIn" 1 8010 3445200791, InvCall "clearWorthless" 1 8820 0, InvCall "crash" 0 3162 4850, InvCall "collectFees" 0 6959 0, InvCall "borrow" 0 5934 0, InvCall "repay" 1 7295 0, InvCall "clearWorthless" 0 3231 0, InvCall "clearWorthless" 1 1599 0, InvCall "seniorIn" 0 5905 3936451371, InvCall "collectFees" 1 4013 0, InvCall "settle" 1 4987 0, InvCall "borrow" 0 1470 0, InvCall "crash" 0 1915 4889, InvCall "lend" 0 6223 0, InvCall "pass" 0 2263 10025355, InvCall "firstLossOut" 0 3093 0, InvCall "firstLossIn" 0 5455 599874971, InvCall "collectFees" 1 6138 0, InvCall "repay" 1 4738 0, InvCall "firstLossIn" 1 882 200016908, InvCall "repay" 1 1573 0, InvCall "pass" 0 1460 10123305, InvCall "collectFees" 1 7327 0, InvCall "repay" 0 8466 0, InvCall "repay" 1 4972 0, InvCall "clearWorthless" 1 1408 0, InvCall "firstLossOut" 1 7396 0, InvCall "pass" 0 304 370574, InvCall "crash" 0 4115 6415, InvCall "firstLossOut" 1 8237 0, InvCall "pass" 1 8469 4277820, InvCall "repay" 1 7953 0, InvCall "lend" 1 7841 0, InvCall "pass" 0 6185 8336009, InvCall "lend" 1 5299 0, InvCall "borrow" 0 6162 0, InvCall "clearWorthless" 1 5245 0, InvCall "collectFees" 1 7996 0, InvCall "clearWorthless" 0 4765 0, InvCall "crash" 0 7363 1435, InvCall "firstLossIn" 0 9994 831617560, InvCall "settle" 0 6077 0, InvCall "borrow" 1 9663 0, InvCall "seniorIn" 0 2530 4070015051, InvCall "settle" 0 6916 0, InvCall "crash" 1 1243 8182, InvCall "firstLossOut" 0 6078 0, InvCall "borrow" 0 3988 0, InvCall "settle" 1 2364 0, InvCall "seniorIn" 0 1728 4490379810, InvCall "pass" 1 1131 521113, InvCall "clearWorthless" 0 1369 0, InvCall "firstLossIn" 1 7406 537540679, InvCall "clearWorthless" 0 2246 0, InvCall "firstLossOut" 1 7851 0, InvCall "pass" 1 9152 4640941, InvCall "pass" 0 4781 6101164, InvCall "lend" 1 555 0, InvCall "seniorOut" 1 4585 0, InvCall "lend" 1 7057 0, InvCall "pass" 1 523 1440458, InvCall "firstLossOut" 0 8774 0, InvCall "clearWorthless" 0 2840 0, InvCall "borrow" 1 524 0, InvCall "seniorIn" 0 7095 334267174, InvCall "clearWorthless" 0 6548 0, InvCall "crash" 0 7604 8602, InvCall "collectFees" 0 2098 0, InvCall "seniorOut" 1 8525 0, InvCall "seniorIn" 0 8609 3042206586, InvCall "firstLossIn" 1 2475 545731554, InvCall "settle" 1 3655 0, InvCall "firstLossOut" 0 6868 0, InvCall "clearWorthless" 0 5186 0, InvCall "firstLossOut" 0 9322 0, InvCall "repay" 0 5330 0, InvCall "repay" 1 159 0, InvCall "repay" 0 3829 0, InvCall "collectFees" 1 4455 0, InvCall "collectFees" 0 2448 0, InvCall "firstLossIn" 0 6303 80752205, InvCall "seniorIn" 0 654 255378455, InvCall "collectFees" 0 6024 0, InvCall "settle" 0 982 0, InvCall "crash" 0 6666 4195, InvCall "settle" 1 1520 0, InvCall "pass" 0 9395 990241, InvCall "firstLossIn" 1 1968 121499207, InvCall "clearWorthless" 0 820 0, InvCall "collectFees" 0 6969 0, InvCall "collectFees" 1 4190 0, InvCall "pass" 0 3312 8989442, InvCall "collectFees" 0 4552 0, InvCall "settle" 0 4177 0, InvCall "crash" 1 8478 2034, InvCall "settle" 0 5932 0, InvCall "borrow" 0 3707 0, InvCall "seniorIn" 1 5581 223265908, InvCall "firstLossIn" 0 162 361985798, InvCall "seniorOut" 1 43 0, InvCall "pass" 1 1434 9914485, InvCall "settle" 1 3772 0, InvCall "firstLossIn" 0 6869 587015713, InvCall "firstLossIn" 0 6290 638608509, InvCall "repay" 1 4427 0, InvCall "lend" 0 4900 0, InvCall "seniorIn" 0 7347 4745765103, InvCall "firstLossIn" 0 43 552439698, InvCall "firstLossIn" 0 2491 637403068, InvCall "repay" 1 7967 0]
+    final = InvFinal 65730916 23722362311 20080559939 3641802372 0 14119502226 455454314 3527851765 2 1 3 7 78
+  ,  InvSeq with
+    seed = 7
+    calls = [InvCall "borrow" 0 6469 0, InvCall "collectFees" 0 1187 0, InvCall "crash" 0 5992 1450, InvCall "crash" 0 615 1908, InvCall "repay" 1 1145 0, InvCall "firstLossOut" 0 9029 0, InvCall "repay" 0 9265 0, InvCall "seniorOut" 0 9552 0, InvCall "seniorIn" 1 813 4193983756, InvCall "seniorIn" 0 4745 1801188482, InvCall "crash" 0 9354 5554, InvCall "crash" 0 1689 3578, InvCall "borrow" 0 8975 0, InvCall "clearWorthless" 0 9247 0, InvCall "seniorIn" 0 8134 1350251823, InvCall "settle" 1 5925 0, InvCall "lend" 0 2946 0, InvCall "clearWorthless" 0 1342 0, InvCall "settle" 1 8605 0, InvCall "pass" 1 7354 4834394, InvCall "settle" 0 1935 0, InvCall "crash" 1 2703 6104, InvCall "firstLossIn" 1 6910 43098469, InvCall "collectFees" 0 9144 0, InvCall "settle" 1 5573 0, InvCall "clearWorthless" 1 9739 0, InvCall "pass" 1 1127 1573880, InvCall "lend" 1 1065 0, InvCall "seniorIn" 1 9470 3531140069, InvCall "lend" 1 5686 0, InvCall "seniorIn" 1 5824 503922616, InvCall "seniorIn" 0 4710 4851479311, InvCall "firstLossOut" 1 6406 0, InvCall "pass" 0 2726 7539714, InvCall "repay" 1 2244 0, InvCall "repay" 1 6805 0, InvCall "borrow" 1 3781 0, InvCall "firstLossIn" 0 2888 163455407, InvCall "firstLossOut" 0 198 0, InvCall "pass" 0 4305 4733612, InvCall "seniorIn" 0 6865 2297050689, InvCall "settle" 1 2057 0, InvCall "clearWorthless" 0 7482 0, InvCall "collectFees" 1 6522 0, InvCall "repay" 1 1697 0, InvCall "pass" 1 1020 3201497, InvCall "seniorOut" 0 7220 0, InvCall "firstLossIn" 0 5572 646025986, InvCall "seniorIn" 0 4 2435317078, InvCall "crash" 0 5958 917, InvCall "seniorOut" 0 6165 0, InvCall "firstLossIn" 1 5692 647692355, InvCall "borrow" 1 2013 0, InvCall "seniorOut" 1 7635 0, InvCall "pass" 1 5110 1444505, InvCall "firstLossIn" 0 5614 795946073, InvCall "lend" 1 2646 0, InvCall "crash" 0 3363 6426, InvCall "firstLossIn" 0 8653 321071361, InvCall "collectFees" 0 4279 0, InvCall "crash" 1 2737 6327, InvCall "firstLossOut" 1 3655 0, InvCall "settle" 0 3923 0, InvCall "repay" 0 3276 0, InvCall "crash" 1 5826 974, InvCall "seniorIn" 1 7738 1114145426, InvCall "clearWorthless" 1 7328 0, InvCall "clearWorthless" 1 5975 0, InvCall "seniorOut" 0 1674 0, InvCall "firstLossOut" 1 3223 0, InvCall "borrow" 0 7908 0, InvCall "settle" 0 7856 0, InvCall "collectFees" 1 1390 0, InvCall "collectFees" 0 6366 0, InvCall "clearWorthless" 0 7833 0, InvCall "firstLossIn" 1 5448 94146944, InvCall "clearWorthless" 1 7589 0, InvCall "repay" 0 2603 0, InvCall "firstLossIn" 0 452 163296831, InvCall "settle" 1 2395 0, InvCall "settle" 1 5742 0, InvCall "firstLossIn" 0 351 16293232, InvCall "clearWorthless" 0 8628 0, InvCall "clearWorthless" 0 7108 0, InvCall "firstLossOut" 0 459 0, InvCall "lend" 0 4800 0, InvCall "crash" 0 9609 5841, InvCall "lend" 1 2148 0, InvCall "seniorIn" 1 7507 2220470900, InvCall "crash" 0 8714 2987, InvCall "crash" 0 7212 3500, InvCall "settle" 0 2455 0, InvCall "firstLossIn" 0 7758 665754893, InvCall "clearWorthless" 0 9118 0, InvCall "seniorIn" 1 8493 3335999595, InvCall "crash" 0 4072 3634, InvCall "lend" 0 1602 0, InvCall "crash" 1 9204 956, InvCall "seniorOut" 1 5335 0, InvCall "settle" 0 4542 0]
+    final = InvFinal 23327608 7104426734 5509909371 1594517363 2 5865568397 0 2614770826 3 1 5 5 75
+  ]
+
+wipeoutFinal : InvFinal
+wipeoutFinal = InvFinal 6 100820833 100820833 0 3 100820833 0 7899179198 3 3 0 0 0
+
+-- =======================================================================================
+-- T-INV on the LEDGER (E1.4b)
+-- =======================================================================================
+--
+-- Each step draws an action from a seeded generator, submits it as a real intent and
+-- applies it as a one-item LENIENT batch: an action that does not fit the pool (no
+-- liquidity, a healthy position, ...) is soft-rejected and changes nothing, exactly like
+-- the Foundry handler's `try`. A HARD failure (reserve mismatch, an invariant violation
+-- inside the kernel) aborts the test. After every batch:
+--   T-INV-01  senior + firstLoss == pool (waterfall on the ledger's state, exact);
+--   T-INV-02  on settle steps: no holder's value moves (+-3 atoms);
+--   T-INV-03  no senior price drop while first loss > 0 (2-atom tolerance, as the pure run);
+--   T-INV-04  senior price <= hurdle while first loss > 0;
+--   T-RES-01  labs-ops's USDCx == pool books + treasury books (`checkReserve`);
+--   books     the TrancheHoldings add up to the vault's supplies, the LoanPositions to
+--             the market's borrow shares, and a refreshed PoolSnapshot adds up.
+-- At the end a forced crash and liquidation books a loss (checked like any step), then
+-- T-INV-06: the borrower repays, the curator's fee shares are collected, every holder
+-- redeems everything, and both supplies reach zero.
+
+-- | The C library LCG: a tiny deterministic generator for the frozen runs.
+lcg : Int -> Int
+lcg r = (r * 1103515245 + 12345) % 2147483648
+
+-- | The run's bookkeeping.
+data LedgerRun = LedgerRun with
+    rnd : Int              -- ^ generator state
+    probe : Atom           -- ^ senior price probe after the last step
+    supply : Atom          -- ^ senior supply after the last step
+    answerE8 : Int         -- ^ the current TCPI answer x 1e8
+    steps : Int
+    filled : Int
+    refused : Int
+    settles : Int
+    losses : Int           -- ^ fills that booked bad debt
+  deriving (Eq, Show)
+
+-- | The default pool's state now.
+stateL : S.World -> Script PoolState
+stateL w = do
+  (_, l) <- S.ledgerOf w S.defaultPoolId
+  (_, t) <- S.treasuryOf w S.defaultPoolId
+  pure (poolStateOf l t)
+
+-- | `vault.convertToAssets(1e24)` on the ledger's state.
+probeL : PoolState -> Time -> Atom
+probeL st t = toAssets 1000000000000000000000000.0 (waterfall S.defaultParams st t) st.vault RoundDown
+
+-- | borrower1's p1 as a pure position (no lots: Parity values the recorded collateral).
+positionL : S.World -> Script (Optional PositionState)
+positionL w = do
+  o <- S.positionOf w S.defaultPoolId w.borrower1 "p1"
+  pure $ fmap (\(_, pos) -> PositionState with
+    borrowShares = pos.borrowShares; collateral = hoursToAtoms pos.collateralHours
+    feePaidUpTo = pos.feePaidUpTo; lots = []) o
+
+-- | The feed's quote now.
+quoteL : S.World -> Time -> Script Quote
+quoteL w t = do
+  (_, feed) <- S.currentFeed w
+  (_, cfg) <- S.oracleConfig w
+  case quotePure cfg feed.keyset feed.latest t of
+    Right q -> pure q
+    Left r -> abort ("no quote: " <> show r)
+
+-- | Atoms down to whole cents.
+centsDown : Atom -> Atom
+centsDown a = floorDiv a 10000.0 * 10000.0
+
+-- | Submit `op` as `who` and apply it as a one-item Lenient batch. Some fill, or None when
+-- the batch soft-rejected it (the pool is unchanged; the allocation is released).
+tryOpL : S.World -> Party -> Text -> IntentOp -> Script (Optional FillOutcome)
+tryOpL w who intentId op = do
+  let pid = S.defaultPoolId
+  spec <- S.intentSpec w pid who intentId op
+  cid <- S.expectOk ("submit " <> intentId) (S.tryIntent w spec)
+  (_, item) <- S.intentItemIn w pid cid
+  r <- S.expectOk ("batch " <> intentId) (S.tryBatchArgs w pid =<< S.batchArgsIn w pid Lenient [item])
+  case r.outcomes of
+    [Filled {outcome}] -> pure (Some outcome)
+    [Rejected {}] -> pure None
+    os -> abort ("expected one outcome, got " <> show (length os))
+
+-- | Book one action's result into the run.
+booked : LedgerRun -> Optional FillOutcome -> LedgerRun
+booked run o = case o of
+  Some f -> run with filled = run.filled + 1; losses = run.losses + (if f.badDebt > 0.0 then 1 else 0)
+  None -> run with refused = run.refused + 1
+
+-- | Every holder's value: senior1, senior2 (senior), junior1 (first loss).
+holderValuesL : S.World -> PoolState -> Time -> Script [Atom]
+holderValuesL w st t = do
+  let p = S.defaultParams
+  forA [(w.senior1, Senior), (w.senior2, Senior), (w.junior1, FirstLoss)] \(who, tr) -> do
+    sh <- sharesToAtoms <$> S.sharesIn w S.defaultPoolId who tr
+    pure (if tr == Senior then seniorValueOf p st t sh else firstLossValueOf p st t sh)
+
+-- | All invariants after a batch. Returns the run with the new probe and supply.
+checkLedgerInvariants : Text -> S.World -> LedgerRun -> Script LedgerRun
+checkLedgerInvariants label w run = do
+  let pid = S.defaultPoolId
+      p = S.defaultParams
+      bad name = abort (label <> ": invariant " <> name <> " failed")
+  t <- getTime
+  (_, l) <- S.ledgerOf w pid
+  st <- stateL w
+  let wf0 = waterfall p st t
+      after = probeL st t
+      supply = st.vault.seniorSupply
+      stayed = min run.supply supply
+      hur = hurdle p st.vault t
+  -- T-INV-01
+  unless (wf0.senior + wf0.firstLoss == wf0.pool) (bad "theTranchesAddUpToThePool")
+  -- T-INV-03
+  when (after < run.probe && wf0.firstLoss /= 0.0
+        && mulDivFloor (run.probe - after) stayed 1000000000000000000000000.0 > 2.0)
+    (bad "seniorsAreProtectedWhileFirstLossLasts")
+  -- T-INV-04
+  when (wf0.firstLoss /= 0.0 && supply /= 0.0 && after > hur
+        && mulDivFloor (after - hur) supply 1000000000000000000000000.0 > 2.0)
+    (bad "seniorsStopAtTheirHurdle")
+  -- T-RES-01
+  S.checkReserve w
+  -- the books match the contracts
+  srs <- queryFilter @TrancheHolding w.ops (\h -> h.poolId == pid && h.tranche == Senior)
+  fls <- queryFilter @TrancheHolding w.ops (\h -> h.poolId == pid && h.tranche == FirstLoss && h.generation == l.vault.flGeneration)
+  let total hs = sum (map (\(_, h) -> sharesToAtoms h.shares) hs)
+  unless (total srs + l.vault.curatorFeeShares == l.vault.seniorSupply) (bad "seniorHoldingsMatchTheBook")
+  unless (total fls == l.vault.flSupply) (bad "firstLossHoldingsMatchTheBook")
+  ps <- queryFilter @LoanPosition w.ops (\x -> x.poolId == pid)
+  unless (sum (map (\(_, x) -> x.borrowShares) ps) == l.market.tBS) (bad "positionsMatchTheMarket")
+  ss <- queryFilter @PoolSnapshot w.ops (\x -> x.poolId == pid)
+  forA_ ss \(_, snap) ->
+    when (snap.batchSeq == l.batchSeq && snap.senior + snap.firstLoss /= snap.pool) (bad "snapshotAddsUp")
+  pure run with probe = after; supply
+
+-- | Publish `answerE8` / 1e8 one minute from now (a new print needs a later asOf).
+printL : S.World -> Int -> Bool -> Script ()
+printL w answerE8 emergency = do
+  S.advance 60
+  _ <- S.publish w ((intToNumeric answerE8 : Numeric 8) / 100000000.0) emergency
+  pure ()
+
+-- | liquidator1 tries to liquidate all of p1 (soft PositionHealthy when it is healthy).
+liquidateL : S.World -> Text -> LedgerRun -> Script LedgerRun
+liquidateL w iid run = do
+  opos <- S.positionOf w S.defaultPoolId w.borrower1 "p1"
+  case opos of
+    Some (_, pos) | pos.borrowShares > 0.0 && pos.collateralHours > 0.0 ->
+      booked run <$> tryOpL w w.liquidator1 iid (OpLiquidate w.borrower1 "p1" pos.collateralHours 20000.0)
+    _ -> pure run
+
+-- | One random step (one or two batches), then the invariants.
+ledgerStep : S.World -> Int -> LedgerRun -> Int -> Script LedgerRun
+ledgerStep w seed run0 i = do
+  let pid = S.defaultPoolId
+      p = S.defaultParams
+      r1 = lcg run0.rnd
+      r2 = lcg r1
+      r3 = lcg r2
+      run = run0 with rnd = r3; steps = run0.steps + 1
+      iid = "inv-" <> show seed <> "-" <> show i
+      label = "seed " <> show seed <> " step " <> show i
+      seniorWho = if r2 % 2 == 0 then w.senior1 else w.senior2
+      bps lo hi = lo + r3 % (hi - lo + 1)
+  t <- getTime
+  st <- stateL w
+  run' <- case r1 % 12 of
+    k | k <= 1 -> booked run <$> tryOpL w seniorWho iid (OpSeniorDeposit (intToDecimal (100 + r3 % 3000)))
+    2 -> booked run <$> tryOpL w w.junior1 iid (OpFirstLossDeposit (intToDecimal (50 + r3 % 800)))
+    3 -> do
+      hs <- S.holdingsIn w pid seniorWho Senior
+      let sh = floorDiv (sharesToAtoms (sum (map (\(_, h) -> h.shares) hs)) * intToAtom (bps 1 5000)) 10000.0
+      if sh == 0.0 then pure run
+        else booked run <$> tryOpL w seniorWho iid (OpSeniorRedeem (atomsToShares sh) (map fst hs))
+    4 -> do
+      hs <- S.holdingsIn w pid w.junior1 FirstLoss
+      let sh = floorDiv (sharesToAtoms (sum (map (\(_, h) -> h.shares) hs)) * intToAtom (bps 1 5000)) 10000.0
+      if sh == 0.0 then pure run
+        else booked run <$> tryOpL w w.junior1 iid (OpFirstLossRedeem (atomsToShares sh) (map fst hs))
+    5 -> if st.vault.idle == 0.0 then pure run
+           else booked run <$> tryOpL w w.curator iid (OpCuratorAllocate (atomsToUsd st.vault.idle))
+    k | k <= 7 -> do
+      opos <- positionL w
+      case opos of
+        Some pos | pos.collateral > 0.0 -> do
+          q <- quoteL w t
+          let room = maxBorrow p pos q t - debtOf p st.market pos t
+              amt = centsDown (floorDiv (max 0.0 room * intToAtom (bps 2000 9000)) 10000.0)
+          if amt < usdToAtoms 1.0 then pure run
+            else booked run <$> tryOpL w w.borrower1 iid (OpBorrow "p1" (atomsToUsd amt) (atomsToUsd (centsDown (floorDiv amt 100.0)) + 1.0))
+        _ -> do
+          -- no collateral left (liquidated): post a fresh receipt
+          rc <- S.mintReceipt w w.host1 600 (25 * 86400)
+          rc' <- S.transferReceipt w rc w.host1 w.borrower1
+          booked run <$> tryOpL w w.borrower1 iid (OpPostCollateral "p1" [rc'])
+    8 -> do
+      opos <- positionL w
+      cash <- S.cashOf w w.borrower1
+      case opos of
+        Some pos | pos.borrowShares > 0.0 -> do
+          let debt = debtOf p st.market pos t
+              amt = min (atomsToUsd (centsDown (floorDiv (debt * intToAtom (bps 1000 10000)) 10000.0))) (cash - 1.0)
+          if amt < 0.01 then pure run
+            else booked run <$> tryOpL w w.borrower1 iid (OpRepay "p1" amt)
+        _ -> pure run
+    9 -> do
+      -- T-INV-02: a settle moves no one's money
+      before <- holderValuesL w st t
+      o <- tryOpL w w.anyone iid OpSettle
+      st' <- stateL w
+      after <- holderValuesL w st' t
+      forA_ (zip before after) \(b, a) ->
+        unless (abs (a - b) <= 3.0) (abort (label <> ": invariant settlingMovesNoOnesMoney failed"))
+      pure (booked run o) with settles = run.settles + 1
+    10 -> do
+      S.advance (3600 + r2 % 259200)
+      printL w run.answerE8 False
+      pure run
+    _ -> do
+      -- a price move within the oracle's normal band, or (1 in 5) an emergency crash to 45%
+      let crash = r3 % 5 == 0
+          a = if crash then run.answerE8 * 45 / 100 else max 50000000 (run.answerE8 * bps 7600 12400 / 10000)
+      printL w a crash
+      liquidateL w (iid <> "-liq") run with answerE8 = a
+  checkLedgerInvariants label w run'
+
+-- | T-INV-06 on the ledger: repay, collect the curator's fee shares, redeem everything.
+unwindL : S.World -> Script ()
+unwindL w = do
+  let pid = S.defaultPoolId
+      p = S.defaultParams
+  t <- getTime
+  st <- stateL w
+  opos <- positionL w
+  forA_ opos \pos -> when (pos.borrowShares > 0.0) do
+    let owed = atomsToUsd (debtOf p st.market pos t) + 1.0
+    cash <- S.cashOf w w.borrower1
+    when (cash < owed) (void (S.mintTo w w.borrower1 (owed - cash)))
+    void (S.single w w.borrower1 (OpRepay "p1" owed))      -- capped at the debt, the rest refunded
+  _ <- S.single w w.anyone OpSettle
+  (_, l) <- S.ledgerOf w pid
+  when (l.vault.curatorFeeShares > 0.0) $
+    void (S.single w w.treasury (OpCollectCuratorFees (atomsToShares l.vault.curatorFeeShares)))
+  forA_ [(w.senior1, Senior), (w.senior2, Senior), (w.junior1, FirstLoss)] \(who, tr) -> do
+    hs <- S.holdingsIn w pid who tr
+    let sh = sum (map (\(_, h) -> h.shares) hs)
+    when (sh > 0.0) $ void $
+      S.single w who (if tr == Senior then OpSeniorRedeem sh (map fst hs) else OpFirstLossRedeem sh (map fst hs))
+  (_, l') <- S.ledgerOf w pid
+  S.assertEqual "T-INV-06: no senior shares left" 0.0 l'.vault.seniorSupply
+  S.assertEqual "T-INV-06: no first-loss shares left" 0.0 l'.vault.flSupply
+  S.checkReserve w
+
+-- | One frozen ledger run: F-LEND, `n` random steps, a forced crash and liquidation
+-- (borrow 95% of the room, emergency print at 40%), then the unwind.
+ledgerRun : Int -> Int -> Script ()
+ledgerRun seed n = do
+  w <- S.setupWorld Parity S.defaultParams
+  S.fLendOn w S.defaultPoolId
+  t <- getTime
+  st <- stateL w
+  (_, feed) <- S.currentFeed w
+  let answerE8 = case feed.latest of
+        Some lt -> truncate (lt.answer * 100000000.0)
+        None -> 368000000
+      run0 = LedgerRun with
+        rnd = seed; probe = probeL st t; supply = st.vault.seniorSupply; answerE8
+        steps = 0; filled = 0; refused = 0; settles = 0; losses = 0
+  run1 <- checkLedgerInvariants ("seed " <> show seed <> " start") w run0
+  run2 <- foldlA (ledgerStep w seed) run1 [1 .. n]
+  -- the forced loss
+  printL w run2.answerE8 False
+  t2 <- getTime
+  opos <- positionL w
+  run3 <- case opos of
+    Some pos | pos.collateral > 0.0 -> do
+      st2 <- stateL w
+      q <- quoteL w t2
+      let room = maxBorrow S.defaultParams pos q t2 - debtOf S.defaultParams st2.market pos t2
+          amt = centsDown (floorDiv (max 0.0 room * 9500.0) 10000.0)
+      r <- if amt < usdToAtoms 1.0 then pure run2
+           else booked run2 <$> tryOpL w w.borrower1 ("inv-" <> show seed <> "-max") (OpBorrow "p1" (atomsToUsd amt) (atomsToUsd amt))
+      checkLedgerInvariants "forced borrow" w r
+    _ -> pure run2
+  let crashed = run3.answerE8 * 40 / 100
+  printL w crashed True
+  run4 <- liquidateL w ("inv-" <> show seed <> "-crash") run3 with answerE8 = crashed
+  run5 <- checkLedgerInvariants "forced crash and liquidation" w run4
+  debug ("ledger T-INV seed " <> show seed <> ": " <> show run5)
+  S.assertTrue "the run filled most steps" (run5.filled * 2 >= run5.steps)
+  S.assertTrue "the run settled" (run5.settles >= 1)
+  S.assertTrue "the run booked a loss" (run5.losses >= 1)
+  unwindL w
+
+-- | T-INV-01..06 on the ledger, seed 11 (40 random steps).
+t_inv_l1_ledgerInvariantsAfterEveryBatchSeed11 : Script ()
+t_inv_l1_ledgerInvariantsAfterEveryBatchSeed11 = ledgerRun 11 40
+
+-- | T-INV-01..06 on the ledger, seed 29 (40 random steps).
+t_inv_l2_ledgerInvariantsAfterEveryBatchSeed29 : Script ()
+t_inv_l2_ledgerInvariantsAfterEveryBatchSeed29 = ledgerRun 29 40

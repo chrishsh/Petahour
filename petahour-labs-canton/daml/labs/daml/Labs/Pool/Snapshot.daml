@@ -1,0 +1,244 @@
+-- | Read-only satellites of a pool (BUILD_SPEC b.9.11): `LicenceLedger`,
+-- `CuratorFeeLedger` and `PoolSnapshot`.
+--
+-- Why satellites? Canton is private by default: a party sees a contract only if it is a
+-- stakeholder (signatory or observer) or the contract is disclosed to it. The hot
+-- `PoolLedger` is signed by labs-ops and observed by nobody, so that the batcher's
+-- archive-and-replace of it (one per batch) leaks nothing. Some parties nevertheless have
+-- a legitimate need to READ parts of the pool's books:
+--   * Petahour (the sister entity) must see how much licence fee accrued and was paid,
+--     and nothing else: `LicenceLedger` (observer petahour).
+--   * The curator and the Labs treasury must see the curator fee position:
+--     `CuratorFeeLedger` (observers curator, treasury).
+--   * Auditors, the reserve attestor and dashboards read the pool's totals, prices and
+--     cash: `PoolSnapshot` (observers = the configured `snapshotReaders`).
+-- Each satellite is a separate contract with its OWN observer set, which is how Daml
+-- expresses "need-to-know" views of one book. They are written only by the pool's single
+-- writer (inside `Batch_Apply` or the escape lane, both with labs-ops's authority), and
+-- only when something a reader cares about moved: a settlement ran or a loss was booked
+-- (b.9.10 step 7). Between refreshes they are slightly stale by design; `asOf` and
+-- `batchSeq` say how stale.
+--
+-- All amounts are kernel atoms (Numeric 0): USD x 1e6, WAD prices x 1e18; `poolCash` is
+-- the only Decimal (USD on the 6-dp grid), because the reserve attestation compares it
+-- with USDCx holdings directly (b.11).
+module Labs.Pool.Snapshot
+  ( LicenceLedger(..)
+  , Licence_Replace(..)
+  , CuratorFeeLedger(..)
+  , Curator_Replace(..)
+  , PoolSnapshot(..)
+  , Snapshot_Replace(..)
+  , SatelliteCids(..)
+  , SatelliteParties(..)
+  , licenceLedgerAt
+  , curatorFeeLedgerAt
+  , poolSnapshotAt
+  , createSatellites
+  , refreshSatellites
+  ) where
+
+import Labs.Errors
+import Labs.Pool.Config (PoolParams)
+import qualified Labs.Pool.Logic as L
+import Labs.Pool.State
+import Labs.Types
+import Labs.Units (atomsToUsd)
+
+-- =======================================================================================
+-- Templates
+-- =======================================================================================
+
+-- | What Petahour may see of a pool: the licence (10 bps a year on average loans) that
+-- accrued, what the treasury already paid and what is still due. Petahour is an observer
+-- only (T-FEE-29: Petahour holds no role in Labs).
+template LicenceLedger
+  with
+    ops : Party
+    petahour : Party
+    poolId : PoolId
+    asOf : Time
+    loanSeconds : Numeric 0        -- ^ sum of loan atoms x seconds since launch
+    licenceAccrued : Numeric 0
+    licencePaid : Numeric 0
+    licenceDue : Numeric 0
+  where
+    signatory ops
+    observer petahour
+    ensure licenceAccrued >= 0.0 && licencePaid >= 0.0 && licenceDue >= 0.0
+
+    -- | Replace by the batch (controller ops). The successor must describe the same pool
+    -- for the same parties (labs/PoolMismatch otherwise).
+    choice Licence_Replace : ContractId LicenceLedger
+      with
+        next : LicenceLedger
+      controller ops
+      do
+        labsRequireC (next.ops == ops && next.petahour == petahour && next.poolId == poolId && next.asOf >= asOf)
+          "PoolMismatch" [("reason", "licenceLedgerSuccessor")]
+        create next
+
+-- | The curator fee position: fee shares held in the treasury book, their value, and the
+-- high-water mark the next fee is measured from (b.9.4 waterfall).
+template CuratorFeeLedger
+  with
+    ops : Party
+    curator : Party
+    treasury : Party
+    poolId : PoolId
+    asOf : Time
+    curatorFeeShares : Numeric 0
+    feeSharesValue : Numeric 0
+    highWater : Numeric 0
+  where
+    signatory ops
+    observer curator, treasury
+
+    choice Curator_Replace : ContractId CuratorFeeLedger
+      with
+        next : CuratorFeeLedger
+      controller ops
+      do
+        labsRequireC (next.ops == ops && next.curator == curator && next.treasury == treasury
+                        && next.poolId == poolId && next.asOf >= asOf)
+          "PoolMismatch" [("reason", "curatorFeeLedgerSuccessor")]
+        create next
+
+-- | The pool's public-to-readers totals: pool value and its senior / first-loss split
+-- (the waterfall), share prices in WAD, market totals, utilisation, losses, the hurdle
+-- index and the pool's cash. `seniorPriceWad = toAssets(10^12 share atoms, Floor) x 10^6`,
+-- i.e. the value of ONE senior share in WAD; `flPriceWad` likewise for first loss.
+template PoolSnapshot
+  with
+    ops : Party
+    readers : [Party]
+    poolId : PoolId
+    asOf : Time
+    batchSeq : Int                 -- ^ the ledger's batchSeq AFTER the batch that wrote it
+    pool : Numeric 0
+    senior : Numeric 0
+    firstLoss : Numeric 0
+    seniorPriceWad : Numeric 0
+    flPriceWad : Numeric 0
+    tSA : Numeric 0
+    tBA : Numeric 0
+    utilisationBps : Numeric 0
+    badDebtTotal : Numeric 0
+    badDebtCovered : Numeric 0
+    hurdleIndex : Numeric 0
+    poolCash : Decimal             -- ^ USD: vault idle + market cash (what USDCx must back)
+  where
+    signatory ops
+    observer readers
+    ensure batchSeq >= 0 && poolCash >= 0.0
+
+    choice Snapshot_Replace : ContractId PoolSnapshot
+      with
+        next : PoolSnapshot
+      controller ops
+      do
+        labsRequireC (next.ops == ops && next.readers == readers && next.poolId == poolId
+                        && next.asOf >= asOf && next.batchSeq >= batchSeq)
+          "PoolMismatch" [("reason", "poolSnapshotSuccessor")]
+        create next
+
+-- | The current satellites of one pool, passed to a batch in `BatchArgs.satellites`.
+data SatelliteCids = SatelliteCids with
+    licenceCid : ContractId LicenceLedger
+    curatorCid : ContractId CuratorFeeLedger
+    snapshotCid : ContractId PoolSnapshot
+  deriving (Eq, Show)
+
+-- | Who the satellites of a pool belong to and who reads them.
+data SatelliteParties = SatelliteParties with
+    ops : Party
+    poolId : PoolId
+    petahour : Party
+    curator : Party
+    treasury : Party
+    readers : [Party]
+  deriving (Eq, Show)
+
+-- =======================================================================================
+-- Values (pure: the same kernel views the batch used)
+-- =======================================================================================
+
+-- | The licence satellite at time `t` for pool state `s`.
+licenceLedgerAt : PoolParams -> SatelliteParties -> PoolState -> Time -> LicenceLedger
+licenceLedgerAt p sp s t = LicenceLedger with
+  ops = sp.ops
+  petahour = sp.petahour
+  poolId = sp.poolId
+  asOf = t
+  loanSeconds = L.loanSecondsView s.market t
+  licenceAccrued = L.licenceAccrued p s.market t
+  licencePaid = s.treasury.licencePaid
+  licenceDue = L.licenceDue p s.market s.treasury t
+
+-- | The curator-fee satellite at time `t`.
+curatorFeeLedgerAt : PoolParams -> SatelliteParties -> PoolState -> Time -> CuratorFeeLedger
+curatorFeeLedgerAt p sp s t = CuratorFeeLedger with
+  ops = sp.ops
+  curator = sp.curator
+  treasury = sp.treasury
+  poolId = sp.poolId
+  asOf = t
+  curatorFeeShares = s.vault.curatorFeeShares
+  feeSharesValue = L.curatorValue p s t
+  highWater = s.vault.highWater
+
+-- | The snapshot at time `t`, labelled with the batch sequence number `seqNo`.
+poolSnapshotAt : PoolParams -> SatelliteParties -> PoolState -> Time -> Int -> PoolSnapshot
+poolSnapshotAt p sp s t seqNo =
+  let w = L.waterfall p s t
+      m = s.market
+      v = s.vault
+  in PoolSnapshot with
+       ops = sp.ops
+       readers = sp.readers
+       poolId = sp.poolId
+       asOf = t
+       batchSeq = seqNo
+       pool = w.pool
+       senior = w.senior
+       firstLoss = w.firstLoss
+       seniorPriceWad = L.seniorPriceWad p s t
+       flPriceWad = L.flPriceWad p s t
+       tSA = L.viewSA p m t
+       tBA = L.viewBA p m t
+       utilisationBps = L.utilisationBps p m t
+       badDebtTotal = m.badDebtTotal
+       badDebtCovered = v.badDebtCovered
+       hurdleIndex = v.hurdleIndex
+       poolCash = atomsToUsd (v.idle + m.marketCash)
+
+-- =======================================================================================
+-- Effects (run with labs-ops's authority: CreatePool, the batch)
+-- =======================================================================================
+
+-- | Create the three satellites of a new pool.
+createSatellites : PoolParams -> SatelliteParties -> PoolState -> Time -> Int -> Update SatelliteCids
+createSatellites p sp s t seqNo = do
+  licenceCid <- create (licenceLedgerAt p sp s t)
+  curatorCid <- create (curatorFeeLedgerAt p sp s t)
+  snapshotCid <- create (poolSnapshotAt p sp s t seqNo)
+  pure SatelliteCids with licenceCid; curatorCid; snapshotCid
+
+-- | Replace the three satellites (b.9.10 step 7). The parties are taken from the current
+-- contracts, which must belong to this ops and pool (labs/PoolMismatch otherwise): the
+-- batcher chooses only WHICH contracts it passes, never what they say.
+refreshSatellites : PoolParams -> Party -> PoolId -> SatelliteCids -> PoolState -> Time -> Int -> Update SatelliteCids
+refreshSatellites p ops poolId cids s t seqNo = do
+  lic <- fetch cids.licenceCid
+  cur <- fetch cids.curatorCid
+  snap <- fetch cids.snapshotCid
+  labsRequireC (lic.ops == ops && cur.ops == ops && snap.ops == ops
+                  && lic.poolId == poolId && cur.poolId == poolId && snap.poolId == poolId)
+    "PoolMismatch" [("reason", "foreignSatellite"), ("poolId", poolIdText poolId)]
+  let sp = SatelliteParties with
+        ops; poolId; petahour = lic.petahour; curator = cur.curator; treasury = cur.treasury
+        readers = snap.readers
+  licenceCid <- exercise cids.licenceCid Licence_Replace with next = licenceLedgerAt p sp s t
+  curatorCid <- exercise cids.curatorCid Curator_Replace with next = curatorFeeLedgerAt p sp s t
+  snapshotCid <- exercise cids.snapshotCid Snapshot_Replace with next = poolSnapshotAt p sp s t seqNo
+  pure SatelliteCids with licenceCid; curatorCid; snapshotCid

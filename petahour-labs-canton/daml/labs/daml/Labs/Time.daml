@@ -1,0 +1,107 @@
+-- | Time helpers and the ledger-time pattern (BUILD_SPEC b.4, `Labs.Time`).
+--
+-- Canton concept: a Daml transaction has a *ledger time* chosen by the submitting
+-- participant and checked by the synchronizer to lie within a tolerance of the record time
+-- (one minute on the Global Synchronizer). Calling `getTime` pins the transaction to that
+-- instant, which makes long prepare-to-execute gaps (external signing, batching) fail.
+--
+-- Labs therefore never calls `getTime` in a batch. Each batch carries an explicit
+-- `batchTime` (and a receipt mint an explicit `mintTime`) in WHOLE seconds, and the choice
+-- only *bounds* ledger time against it with `isLedgerTimeGE` / `isLedgerTimeLT` /
+-- `isLedgerTimeLE`. These record constraints that the participant must satisfy instead
+-- of fixing one instant. All interest and licence arithmetic then uses the explicit time,
+-- in whole seconds exactly like Solidity's `block.timestamp`.
+module Labs.Time
+  ( epoch
+  , year
+  , microsOf
+  , fromMicros
+  , fromSeconds
+  , toSeconds
+  , secondsBetween
+  , isWholeSeconds
+  , assertWholeSeconds
+  , requireLedgerTimeNear
+  , ledgerTimeNearTolerance
+  , isFresh
+  , ageSeconds
+  ) where
+
+import DA.Date (Month(..), datetime)
+import DA.Fail (ActionFailWithStatus)
+import DA.Time
+import Labs.Errors
+
+-- | 1970-01-01T00:00:00Z.
+epoch : Time
+epoch = datetime 1970 Jan 1 0 0 0
+
+-- | Seconds in a (365-day) year, as in the Solidity PoC (`YEAR = 365 days`).
+year : Int
+year = 31536000
+
+-- | Microseconds since the Unix epoch.
+microsOf : Time -> Int
+microsOf t = convertRelTimeToMicroseconds (subTime t epoch)
+
+-- | The time `n` microseconds after the epoch.
+fromMicros : Int -> Time
+fromMicros n = addRelTime epoch (convertMicrosecondsToRelTime n)
+
+-- | The time `n` seconds after the epoch.
+fromSeconds : Int -> Time
+fromSeconds n = addRelTime epoch (seconds n)
+
+-- | Whole seconds since the epoch, rounded down: floor(micros / 1_000_000).
+toSeconds : Time -> Int
+toSeconds t = floorDivInt (microsOf t) 1000000
+
+-- | Floor division on Int (Daml's `/` on Int truncates toward zero).
+floorDivInt : Int -> Int -> Int
+floorDivInt a b =
+  let q = a / b
+  in if (a % b /= 0) && ((a < 0) /= (b < 0)) then q - 1 else q
+
+-- | `secondsBetween t0 t1` = t1 - t0 in whole seconds (floor). A negative interval means
+-- time ran backwards: `labs/TimeRegression` (meta from, to in micros).
+secondsBetween : Time -> Time -> Int
+secondsBetween t0 t1 =
+  let d = microsOf t1 - microsOf t0
+  in if d < 0
+       then labsFail "TimeRegression" failedPrecondition [("from", show (microsOf t0)), ("to", show (microsOf t1))]
+       else d / 1000000
+
+-- | True when the time has no sub-second part.
+isWholeSeconds : Time -> Bool
+isWholeSeconds t = microsOf t % 1000000 == 0
+
+-- | Fail with `labs/LedgerTimeSkew` unless the time is a whole second. Generalised from
+-- the spec's `Time -> Update ()` to any monad that can fail with a status, so it also runs
+-- directly in Daml Script.
+assertWholeSeconds : ActionFailWithStatus m => Time -> m ()
+assertWholeSeconds t =
+  labsRequire (isWholeSeconds t) "LedgerTimeSkew" failedPrecondition
+    [("time", show (microsOf t)), ("reason", "not whole seconds")]
+
+-- | How far ledger time may run ahead of an explicit batch or mint time.
+ledgerTimeNearTolerance : RelTime
+ledgerTimeNearTolerance = seconds 60
+
+-- | Bound ledger time to [t, t + 60 s): the explicit time may not lie in the future of
+-- ledger time, nor be 60 s or more behind it. Otherwise `labs/LedgerTimeSkew`.
+-- (T-BATCH-05: now + 1 s fails, now - 60 s fails, now - 59 s passes.)
+requireLedgerTimeNear : Time -> Update ()
+requireLedgerTimeNear t = do
+  notFuture <- isLedgerTimeGE t
+  recent <- isLedgerTimeLT (addRelTime t ledgerTimeNearTolerance)
+  labsRequire (notFuture && recent) "LedgerTimeSkew" failedPrecondition
+    [("time", show (microsOf t)), ("notFuture", show notFuture), ("recent", show recent)]
+
+-- | Fail-closed freshness: True while ledger time <= asOf + maxStaleness
+-- (age exactly maxStaleness is still fresh; one more second is stale).
+isFresh : Time -> RelTime -> Update Bool
+isFresh asOf maxStaleness = isLedgerTimeLE (addRelTime asOf maxStaleness)
+
+-- | Age of `asOf` at the explicit time `now`, in whole seconds (TimeRegression if negative).
+ageSeconds : Time -> Time -> Int
+ageSeconds asOf now = secondsBetween asOf now

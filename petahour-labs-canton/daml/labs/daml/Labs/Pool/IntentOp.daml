@@ -1,0 +1,275 @@
+-- | The operations a user can ask a pool to do, and what a filled one did (BUILD_SPEC
+-- b.9.9 `IntentOp`, b.9.10 `FillOutcome`).
+--
+-- This module holds only DATA and pure helpers, so that both the batch
+-- (Labs.Pool.Ledger) and the intent templates (Labs.Pool.Intent) can use them. Daml
+-- modules cannot import each other in a cycle, and the intent's escape choice needs the
+-- ledger while the ledger needs the operations; putting the vocabulary below both breaks
+-- the cycle. `Labs.Pool.Intent` re-exports everything here, so code can keep importing
+-- the spec's module.
+module Labs.Pool.IntentOp
+  ( IntentOp(..)
+  , opClass
+  , opName
+  , opPositionRef
+  , opPositionId
+  , opHoldingCids
+  , opReceiptCids
+  , inboundAmount
+  , needsEligibility
+  , isCuratorOp
+  , isTreasuryOp
+  , isRiskReducing
+  , toPureOp
+  , FillOutcome(..)
+  , outcomeOfPlan
+  ) where
+
+import Labs.Iface.Holding (Holding)
+import Labs.Math (Atom)
+import Labs.Pool.Holding (TrancheHolding)
+import Labs.Pool.Logic (FillPlan(..), HoldingIn, PureOp(..), ReceiptIn)
+import Labs.Pool.Position (LoanPosition)
+import Labs.Receipts (PledgedReceipt, WarehouseReceipt)
+import Labs.Types
+import Labs.Units (hoursToAtoms, sharesToAtoms, usdToAtoms)
+
+-- =======================================================================================
+-- Operations
+-- =======================================================================================
+
+-- | Everything a user can ask a pool to do. USD amounts are Decimals on the 6-dp grid,
+-- shares are 12 dp, GPU-hours 18 dp; the kernel converts them to atoms.
+data IntentOp
+  = OpSeniorDeposit with assets : Decimal
+  | OpSeniorWithdraw with assets : Decimal; holdingCids : [ContractId TrancheHolding]
+  | OpSeniorRedeem with shares : Numeric 12; holdingCids : [ContractId TrancheHolding]
+  | OpFirstLossDeposit with assets : Decimal
+  | OpFirstLossWithdraw with assets : Decimal; holdingCids : [ContractId TrancheHolding]
+  | OpFirstLossRedeem with shares : Numeric 12; holdingCids : [ContractId TrancheHolding]
+  | OpPostCollateral with positionId : Text; receiptCids : [ContractId WarehouseReceipt]
+  | OpWithdrawCollateral with positionId : Text; hours : Numeric 18
+  | OpBorrow with positionId : Text; assets : Decimal; maxFee : Decimal
+  | OpRepay with positionId : Text; assets : Decimal
+  | OpLiquidate with borrower : Party; positionId : Text; seizeHours : Numeric 18; maxRepay : Decimal
+  | OpCuratorAllocate with assets : Decimal
+  | OpCuratorDeallocate with assets : Decimal
+  | OpCollectCuratorFees with shares : Numeric 12
+  | OpPayLicence
+  | OpSettle
+  | OpClearWorthless
+  | OpTreasuryCoInvest with assets : Decimal
+  | OpTreasuryFund with assets : Decimal
+  | OpTreasuryWithdraw with assets : Decimal
+  | OpTreasuryRedeemFirstLoss with shares : Numeric 12; holdingCids : [ContractId TrancheHolding]
+  | OpDonate with assets : Decimal
+  deriving (Eq, Show)
+
+-- | The batch class of an operation (ledger-enforced order: cures, liquidations, deposits,
+-- releases, borrows, redeems, housekeeping). Same table as `Labs.Pool.Logic.pureOpClass`.
+opClass : IntentOp -> OpClass
+opClass op = case op of
+  OpRepay {} -> ClsCure
+  OpPostCollateral {} -> ClsCure
+  OpLiquidate {} -> ClsLiquidation
+  OpSeniorDeposit {} -> ClsDeposit
+  OpFirstLossDeposit {} -> ClsDeposit
+  OpDonate {} -> ClsDeposit
+  OpTreasuryCoInvest {} -> ClsDeposit
+  OpTreasuryFund {} -> ClsDeposit
+  OpCuratorAllocate {} -> ClsDeposit
+  OpWithdrawCollateral {} -> ClsRelease
+  OpCuratorDeallocate {} -> ClsRelease
+  OpBorrow {} -> ClsBorrow
+  OpSeniorWithdraw {} -> ClsRedeem
+  OpSeniorRedeem {} -> ClsRedeem
+  OpFirstLossWithdraw {} -> ClsRedeem
+  OpFirstLossRedeem {} -> ClsRedeem
+  OpTreasuryRedeemFirstLoss {} -> ClsRedeem
+  OpTreasuryWithdraw {} -> ClsRedeem
+  OpCollectCuratorFees {} -> ClsRedeem
+  OpSettle -> ClsHousekeeping
+  OpPayLicence -> ClsHousekeeping
+  OpClearWorthless -> ClsHousekeeping
+
+-- | A short name for error metadata.
+opName : IntentOp -> Text
+opName op = case op of
+  OpSeniorDeposit {} -> "seniorDeposit"
+  OpSeniorWithdraw {} -> "seniorWithdraw"
+  OpSeniorRedeem {} -> "seniorRedeem"
+  OpFirstLossDeposit {} -> "firstLossDeposit"
+  OpFirstLossWithdraw {} -> "firstLossWithdraw"
+  OpFirstLossRedeem {} -> "firstLossRedeem"
+  OpPostCollateral {} -> "postCollateral"
+  OpWithdrawCollateral {} -> "withdrawCollateral"
+  OpBorrow {} -> "borrow"
+  OpRepay {} -> "repay"
+  OpLiquidate {} -> "liquidate"
+  OpCuratorAllocate {} -> "curatorAllocate"
+  OpCuratorDeallocate {} -> "curatorDeallocate"
+  OpCollectCuratorFees {} -> "collectCuratorFees"
+  OpPayLicence -> "payLicence"
+  OpSettle -> "settle"
+  OpClearWorthless -> "clearWorthless"
+  OpTreasuryCoInvest {} -> "treasuryCoInvest"
+  OpTreasuryFund {} -> "treasuryFund"
+  OpTreasuryWithdraw {} -> "treasuryWithdraw"
+  OpTreasuryRedeemFirstLoss {} -> "treasuryRedeemFirstLoss"
+  OpDonate {} -> "donate"
+
+-- | The position an operation touches, as (borrower, position id). The borrower is the
+-- requester, except in a liquidation (a third party's position).
+opPositionRef : Party -> IntentOp -> Optional (Party, Text)
+opPositionRef requester op = case op of
+  OpPostCollateral {positionId} -> Some (requester, positionId)
+  OpWithdrawCollateral {positionId} -> Some (requester, positionId)
+  OpBorrow {positionId} -> Some (requester, positionId)
+  OpRepay {positionId} -> Some (requester, positionId)
+  OpLiquidate {borrower, positionId} -> Some (borrower, positionId)
+  _ -> None
+
+-- | The position id of a position operation.
+opPositionId : IntentOp -> Optional Text
+opPositionId op = case op of
+  OpPostCollateral {positionId} -> Some positionId
+  OpWithdrawCollateral {positionId} -> Some positionId
+  OpBorrow {positionId} -> Some positionId
+  OpRepay {positionId} -> Some positionId
+  OpLiquidate {positionId} -> Some positionId
+  _ -> None
+
+-- | Tranche holdings listed by a withdrawal or redemption (burned on fill).
+opHoldingCids : IntentOp -> [ContractId TrancheHolding]
+opHoldingCids op = case op of
+  OpSeniorWithdraw {holdingCids} -> holdingCids
+  OpSeniorRedeem {holdingCids} -> holdingCids
+  OpFirstLossWithdraw {holdingCids} -> holdingCids
+  OpFirstLossRedeem {holdingCids} -> holdingCids
+  OpTreasuryRedeemFirstLoss {holdingCids} -> holdingCids
+  _ -> []
+
+-- | Warehouse receipts offered as collateral (pledged on fill).
+opReceiptCids : IntentOp -> [ContractId WarehouseReceipt]
+opReceiptCids op = case op of
+  OpPostCollateral {receiptCids} -> receiptCids
+  _ -> []
+
+-- | The cash an inbound operation brings, i.e. the amount its allocation must lock:
+-- deposits, treasury funding, donations and repayments bring `assets`; a liquidation
+-- brings `maxRepay` (the unused part is refunded).
+inboundAmount : IntentOp -> Optional Decimal
+inboundAmount op = case op of
+  OpSeniorDeposit {assets} -> Some assets
+  OpFirstLossDeposit {assets} -> Some assets
+  OpTreasuryFund {assets} -> Some assets
+  OpDonate {assets} -> Some assets
+  OpRepay {assets} -> Some assets
+  OpLiquidate {maxRepay} -> Some maxRepay
+  _ -> None
+
+-- | Operations whose requester must be an eligible Labs member (KYC credential valid at
+-- submit; re-checked against the freeze list and the expiry at batch time).
+needsEligibility : IntentOp -> Bool
+needsEligibility op = case op of
+  OpSeniorDeposit {} -> True
+  OpFirstLossDeposit {} -> True
+  OpPostCollateral {} -> True
+  OpWithdrawCollateral {} -> True
+  OpBorrow {} -> True
+  OpLiquidate {} -> True
+  OpTreasuryCoInvest {} -> True
+  _ -> False
+
+-- | Operations only the pool's curator may request.
+isCuratorOp : IntentOp -> Bool
+isCuratorOp op = case op of
+  OpCuratorAllocate {} -> True
+  OpCuratorDeallocate {} -> True
+  _ -> False
+
+-- | Operations only the Labs treasury may request.
+isTreasuryOp : IntentOp -> Bool
+isTreasuryOp op = case op of
+  OpTreasuryCoInvest {} -> True
+  OpTreasuryFund {} -> True
+  OpTreasuryWithdraw {} -> True
+  OpTreasuryRedeemFirstLoss {} -> True
+  _ -> False
+
+-- | Operations that may use the escape lane (`PoolIntent_Escape`, b.9.9): they can only
+-- reduce a user's exposure (settle, repay, pay the licence, exits, collateral release,
+-- liquidation).
+isRiskReducing : IntentOp -> Bool
+isRiskReducing op = case op of
+  OpSettle -> True
+  OpRepay {} -> True
+  OpPayLicence -> True
+  OpSeniorWithdraw {} -> True
+  OpSeniorRedeem {} -> True
+  OpFirstLossWithdraw {} -> True
+  OpFirstLossRedeem {} -> True
+  OpWithdrawCollateral {} -> True
+  OpLiquidate {} -> True
+  _ -> False
+
+-- | The kernel's form of an operation: amounts in atoms, the listed holdings and receipts
+-- already fetched by the ledger layer.
+toPureOp : IntentOp -> [HoldingIn] -> [ReceiptIn] -> PureOp
+toPureOp op hs rs = case op of
+  OpSeniorDeposit a -> PSeniorDeposit (usdToAtoms a)
+  OpSeniorWithdraw a _ -> PSeniorWithdraw (usdToAtoms a) hs
+  OpSeniorRedeem sh _ -> PSeniorRedeem (sharesToAtoms sh) hs
+  OpFirstLossDeposit a -> PFirstLossDeposit (usdToAtoms a)
+  OpFirstLossWithdraw a _ -> PFirstLossWithdraw (usdToAtoms a) hs
+  OpFirstLossRedeem sh _ -> PFirstLossRedeem (sharesToAtoms sh) hs
+  OpPostCollateral _ _ -> PPostCollateral rs
+  OpWithdrawCollateral _ h -> PWithdrawCollateral (hoursToAtoms h)
+  OpBorrow _ a mf -> PBorrow (usdToAtoms a) (Some (usdToAtoms mf))
+  OpRepay _ a -> PRepay (usdToAtoms a)
+  OpLiquidate _ _ seize mr -> PLiquidate (hoursToAtoms seize) (usdToAtoms mr)
+  OpCuratorAllocate a -> PCuratorAllocate (usdToAtoms a)
+  OpCuratorDeallocate a -> PCuratorDeallocate (usdToAtoms a)
+  OpCollectCuratorFees sh -> PCollectCuratorFees (sharesToAtoms sh)
+  OpPayLicence -> PPayLicence
+  OpSettle -> PSettle
+  OpClearWorthless -> PClearWorthless
+  OpTreasuryCoInvest a -> PTreasuryCoInvest (usdToAtoms a)
+  OpTreasuryFund a -> PTreasuryFund (usdToAtoms a)
+  OpTreasuryWithdraw a -> PTreasuryWithdraw (usdToAtoms a)
+  OpTreasuryRedeemFirstLoss sh _ -> PTreasuryRedeemFirstLoss (sharesToAtoms sh) hs
+  OpDonate a -> PDonate (usdToAtoms a)
+
+-- =======================================================================================
+-- Fill outcome
+-- =======================================================================================
+
+-- | What one filled item did (b.9.10). The nine atom fields are the kernel's `FillPlan`
+-- numbers. Deviation (additive): `cashInCids` (the pool-owned holdings the executed
+-- allocation produced) and `pledgedCids` (the liens created from posted receipts) are
+-- returned too, because the batch must track them and a choice can only hand contract
+-- ids back through its result.
+data FillOutcome = FillOutcome with
+    assetsIn : Atom
+    assetsOut : Atom
+    refund : Atom
+    sharesMinted : Atom
+    sharesBurned : Atom
+    fee : Atom
+    repaid : Atom
+    badDebt : Atom
+    seizedHourAtoms : Atom
+    createdHoldings : [ContractId TrancheHolding]
+    createdReceipts : [ContractId WarehouseReceipt]
+    positionCid : Optional (ContractId LoanPosition)
+    cashInCids : [ContractId Holding]
+    pledgedCids : [ContractId PledgedReceipt]
+  deriving (Eq, Show)
+
+-- | The atom part of an outcome, straight from the plan (no contracts yet).
+outcomeOfPlan : FillPlan -> FillOutcome
+outcomeOfPlan p = FillOutcome with
+  assetsIn = p.assetsIn; assetsOut = p.assetsOut; refund = p.refund
+  sharesMinted = p.sharesMinted; sharesBurned = p.sharesBurned; fee = p.fee
+  repaid = p.repaid; badDebt = p.badDebt; seizedHourAtoms = p.seizedHourAtoms
+  createdHoldings = []; createdReceipts = []; positionCid = None; cashInCids = []; pledgedCids = []

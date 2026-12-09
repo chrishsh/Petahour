@@ -1,0 +1,904 @@
+-- | The pool's single writer (BUILD_SPEC b.9.7) and the batch algorithm (b.9.10).
+--
+-- Why one writer? On Ethereum every transaction is ordered by the chain, so a vault can
+-- update its totals in place. On Canton two transactions that consume the same contract
+-- conflict and one of them fails. A pool whose totals lived in a contract that every user
+-- consumed would serialise all users and fail most of their submissions. Petahour Labs
+-- instead keeps the pool's aggregates in ONE contract, `PoolLedger`, that only labs-ops
+-- signs, and lets ONE party (the batcher, through `Batch_Apply` in Labs.Governance) roll
+-- it forward. Users never touch it: they submit `PoolIntent`s (Labs.Pool.Intent), and a
+-- batch applies many intents in one transaction, in an order the ledger itself enforces.
+--
+-- What a batch does (`runBatch`, b.9.10):
+--   1. Fetch the pool configuration; check the batch clock (whole seconds, close to ledger
+--      time, not before the previous batch), the expected sequence number and the size.
+--   2. Check the ORDER of the items: cures, liquidations, deposits, releases, borrows,
+--      redeems, housekeeping; FIFO (requestedAt, then intentId) inside a class. A batch out
+--      of order aborts (labs/BatchOrderViolation): the batcher cannot pick who goes first.
+--   3. Fetch the oracle quote, the freeze list and the treasury book once.
+--   4. Fold over the items with one state thread (pool state, touched positions, cash
+--      holdings, outcomes). For each item: per-requester quota, deadline, gather inputs,
+--      run the PURE kernel (`Labs.Pool.Logic.step`), then perform the effects: release
+--      pledged lots, `PoolIntent_Fill` (requester-side effects), and move cash.
+--   5. Write each touched `LoanPosition` once.
+--   6. Consolidate cash holdings and check the reserve: the USDCx holdings must add up to
+--      exactly what the book says (labs/ReserveMismatch otherwise, hard).
+--   7. Replace the read-only satellites (Labs.Pool.Snapshot: licence, curator fee, pool
+--      snapshot) when a settlement ran or a loss was booked, if the batch passed them.
+--   8. Create the successor `PoolLedger` with batchSeq + 1.
+--
+-- Strict vs Lenient: in Strict mode any refused item aborts the whole transaction (the
+-- ledger is unchanged, the batcher retries without it). In Lenient mode a SOFT refusal
+-- closes the intent with `PoolIntent_Reject` (its cash allocation is cancelled) and the
+-- batch goes on; HARD refusals (`Labs.Pool.Logic.hardErrorIds`) always abort.
+--
+-- Cash routing. The kernel keeps two books in atoms: the pool's cash (vault idle plus the
+-- market's cash) and the treasury's cash. The real money is USDCx holdings owned by
+-- labs-ops, tracked as two lists of contract ids (`poolCashCids`, `TreasuryLedger.cashCids`).
+-- For every filled item the batch moves holdings so that both lists keep matching their
+-- book:
+--   * cash in   = the executed allocation (to the treasury list for OpTreasuryFund,
+--                 otherwise to the pool list);
+--   * cash out  = payout + refund, paid to the requester through the requester's transfer
+--                 preapproval (from the treasury list for OpTreasuryWithdraw, otherwise
+--                 from the pool list), and the Petahour licence (from the treasury list);
+--   * internal  = x = poolIn - poolOut - (change of the pool book); x > 0 moves x from the
+--                 pool list to the treasury list (an origination fee, curator fees), x < 0
+--                 the other way (a treasury co-investment). Both are ops-to-ops transfers.
+--   The treasury book must then change by exactly treasuryIn - treasuryOut - licence + x
+--   (labs/ReserveMismatch otherwise).
+module Labs.Pool.Ledger
+  ( -- * Templates
+    PoolLedger(..)
+  , PoolLedger_ApplyBatch(..)
+  , PoolLedger_Escape(..)
+  , TreasuryLedger(..)
+  , TreasuryLedger_Replace(..)
+    -- * Batch vocabulary
+  , BatchItem(..)
+  , Housekeeping(..)
+  , BatchArgs(..)
+  , ItemOutcome(..)
+  , BatchResult(..)
+  , SatelliteCids(..)
+    -- * Ordering
+  , OrderKey
+  , intentOrderKey
+  , housekeepingOrderKey
+    -- * Helpers
+  , maxCashCids
+  , poolStateOf
+  , runBatch
+  ) where
+
+import DA.Action (foldlA, when)
+import DA.Foldable (forA_)
+import DA.List (unique)
+import qualified DA.Map as Map
+import DA.Optional (fromOptional, isNone, isSome)
+import qualified DA.Set as Set
+import qualified DA.Text as T
+
+import Petahour.Oracle (TcpiFeed)
+
+import Labs.Errors
+import DA.Time (isLedgerTimeGT)
+
+import Labs.Iface.Holding (Holding)
+import Labs.Iface.Transfer (AnyPreapproval, CashRegistry_TransferPreapproved(..))
+import Labs.Math (Atom)
+import Labs.Liquidation (StandingBid(..), StandingBid_Fill(..), bidOrderRef)
+import Labs.Membership (FreezeList(..))
+import Labs.Oracle (Quote, fetchQuote)
+import Labs.Pool.Config (PoolConfig(..), PoolConfigData(..), PoolParams, poolParamsOf)
+import Labs.Pool.Escape (escapeOpensAt, requireEscapeLane)
+import Labs.Pool.Holding (TrancheHolding(..), TrancheHolding_BurnStale(..))
+import Labs.Pool.Intent
+import Labs.Pool.Logic (FillPlan(..), HoldingIn(..), LotRelease(..), PureOp(..), ReceiptIn(..), StepCtx(..), isHardRejection, step)
+import Labs.Pool.Position (LoanPosition(..), LoanPosition_Apply(..), positionStateOf)
+import Labs.Pool.Snapshot (SatelliteCids(..), refreshSatellites)
+import Labs.Pool.State
+import Labs.Receipts (PledgedLot(..), PledgedReceipt, Pledged_Release(..), WarehouseReceipt(..), lotOf, splitId)
+import Labs.Time (assertWholeSeconds, microsOf, requireLedgerTimeNear)
+import Labs.Types
+import Labs.Units (atomsToUsd, hoursToAtoms, sharesToAtoms, usdToAtoms)
+
+-- =======================================================================================
+-- Templates
+-- =======================================================================================
+
+-- | The pool's aggregates (b.9.7): market and vault state, the pool's cash holdings and
+-- the batch clock. Only labs-ops signs it; it changes only through `PoolLedger_ApplyBatch`
+-- (reached from `BatcherDelegation.Batch_Apply`) or `PoolLedger_Escape` (reached from the
+-- escape lane). Deviation (E1.2 D-2 pattern): `compliance` pins whose freeze list counts.
+template PoolLedger
+  with
+    ops : Party
+    poolId : PoolId
+    configCid : ContractId PoolConfig
+    compliance : Party
+    market : MarketState
+    vault : VaultState
+    poolCashCids : [ContractId Holding]     -- ^ at most `maxCashCids` after a batch
+    batchSeq : Int
+    lastBatchAt : Time
+  where
+    signatory ops
+    ensure batchSeq >= 0 && allNonNegative market vault
+
+    -- | Apply one batch. Controller ops: only a choice body that already has ops's
+    -- authority (the batcher's delegation) can exercise it (T-LEND-17).
+    choice PoolLedger_ApplyBatch : BatchResult
+      with
+        args : BatchArgs
+      controller ops
+      do runBatch this args False
+
+    -- | The escape lane (b.9.9). A single batcher is a liveness risk: if it stops,
+    -- nobody could repay a loan or leave the pool. So when no batch has run for
+    -- `cfg.escapeGrace` (2 days), the requester of a RISK-REDUCING intent (settle, repay,
+    -- pay the licence, withdraw, redeem, withdraw collateral, liquidate) may apply that
+    -- one intent alone, as a one-item Strict batch, without the batcher. Checks, in order:
+    --   intent of another pool / ops, or of another requester  -> PoolMismatch
+    --   op not risk-reducing (e.g. a borrow)                   -> EscapeNotOpen
+    --   ledger time <= lastBatchAt + escapeGrace               -> EscapeNotOpen
+    --   items /= [ItemIntent intentCid ..] or mode /= Strict   -> EscapeNotOpen
+    -- then the normal batch algorithm runs (forced Strict, exactly one item).
+    -- Deviation: the spec reaches this choice (controller ops) from `PoolIntent_Escape`
+    -- on the intent. That choice would have to mention `PoolLedger` in Labs.Pool.Intent,
+    -- which this module imports (a cycle), so the escape lane is this choice itself, with
+    -- the intent's requester as controller (a choice argument). Its body has labs-ops's
+    -- authority because labs-ops signs this contract. The requester reaches the ledger by
+    -- explicit disclosure, as the spec's escape body (which fetched it) also required.
+    choice PoolLedger_Escape : BatchResult
+      with
+        requester : Party
+        intentCid : ContractId PoolIntent
+        args : BatchArgs
+      controller requester
+      do
+        i <- fetch intentCid
+        labsRequireC (i.ops == ops && i.poolId == poolId && i.requester == requester) "PoolMismatch"
+          [("reason", "foreignIntent"), ("intentId", i.intentId)]
+        _ <- requireEscapeLane i.op
+        cfgC <- fetch configCid
+        open <- isLedgerTimeGT (escapeOpensAt lastBatchAt cfgC.config.escapeGrace)
+        labsRequireC open "EscapeNotOpen" [("reason", "batcherLive"), ("lastBatchAt", show (microsOf lastBatchAt))]
+        let onlySelf = case args.items of
+              [ItemIntent {intentCid = c}] -> c == intentCid
+              _ -> False
+        labsRequireC (onlySelf && args.mode == Strict) "EscapeNotOpen" [("reason", "oneStrictItemOfThisIntent")]
+        runBatch this args True
+
+-- | The pool's treasury book (fees, co-investment, the Petahour licence). Replaced only
+-- when a batch changed it.
+template TreasuryLedger
+  with
+    ops : Party
+    poolId : PoolId
+    treasury : Party
+    petahour : Party
+    state : TreasuryState
+    cashCids : [ContractId Holding]
+  where
+    signatory ops
+    observer treasury, petahour
+    ensure state.cash >= 0.0 && state.licencePaid >= 0.0
+
+    choice TreasuryLedger_Replace : ContractId TreasuryLedger
+      with
+        state' : TreasuryState
+        cashCids' : [ContractId Holding]
+      controller ops
+      do create this with state = state'; cashCids = cashCids'
+
+-- =======================================================================================
+-- Batch vocabulary (b.9.10)
+-- =======================================================================================
+
+-- | One batch item.
+--   * `ItemIntent`: a user's intent. `positionCid` is the current `LoanPosition` for a
+--     position operation (None on its first touch, or when an earlier item of the same
+--     batch already touched it); `payoutPreapproval` is the requester's transfer
+--     preapproval, required when the item pays the requester.
+--   * `ItemBidFill`: fill a liquidator's `StandingBid` (Labs.Liquidation) against
+--     `borrower`'s position, seizing up to `seizeHours`. Ordered as (ClsLiquidation,
+--     bid.createdAt, "bid:" <> bidId), so bids fill in the order they were posted (the
+--     Labs desk backstop, posted first and expected to be filled last, is simply passed
+--     last by the batcher in a later priority batch). One fill per bid per batch: the
+--     fill consumes the bid and re-creates it with its remaining funding legs.
+--   * `ItemHousekeeping`: settle, pay the licence, clear a worthless first-loss
+--     generation, burn stale first-loss holdings. No requester.
+data BatchItem
+  = ItemIntent with
+      intentCid : ContractId PoolIntent
+      positionCid : Optional (ContractId LoanPosition)
+      payoutPreapproval : Optional (ContractId AnyPreapproval)
+  | ItemBidFill with
+      bidCid : ContractId StandingBid
+      borrower : Party
+      bidPositionCid : ContractId LoanPosition   -- ^ spec `positionCid`; renamed (Daml: one type per field name)
+      seizeHours : Numeric 18
+  | ItemHousekeeping with
+      hk : Housekeeping
+  deriving (Eq, Show)
+
+-- | Housekeeping items (run by the batcher, no user intent).
+data Housekeeping
+  = HkSettle
+  | HkPayLicence
+  | HkClearWorthless
+  | HkBurnStale with cids : [ContractId TrancheHolding]
+  deriving (Eq, Show)
+
+-- | Arguments of one batch. `satellites`: the pool's current read-only satellites
+-- (LicenceLedger, CuratorFeeLedger, PoolSnapshot); when given, they are replaced if a
+-- settlement ran or a loss was booked (step 7). None leaves them untouched (stale).
+data BatchArgs = BatchArgs with
+    batchTime : Time                                -- ^ whole seconds, close to ledger time
+    expectedSeq : Int                               -- ^ must equal the ledger's batchSeq
+    mode : BatchMode
+    items : [BatchItem]
+    treasuryCid : ContractId TreasuryLedger
+    feedCid : ContractId TcpiFeed
+    freezeCid : ContractId FreezeList
+    petahourPreapproval : ContractId AnyPreapproval -- ^ where licence payments go
+    satellites : Optional SatelliteCids             -- ^ b.9.11 satellites to refresh
+    batchRef : Text                                 -- ^ written into cash-transfer metadata
+  deriving (Eq, Show)
+
+-- | What happened to one item. `ref` is the intent id, "bid:<bidId>" for a standing bid,
+-- or "hk:<index>" for housekeeping.
+data ItemOutcome
+  = Filled with ref : Text; outcome : FillOutcome
+  | Rejected with ref : Text; rejection : Rejection
+  deriving (Eq, Show)
+
+-- | The result of a batch: the successor contracts and the outcomes in item order.
+data BatchResult = BatchResult with
+    ledgerCid : ContractId PoolLedger
+    treasuryCid : ContractId TreasuryLedger
+    newSeq : Int
+    outcomes : [ItemOutcome]
+    satellites : Optional SatelliteCids  -- ^ deviation (additive): the refreshed satellites
+  deriving (Eq, Show)
+
+-- =======================================================================================
+-- Ordering
+-- =======================================================================================
+
+-- | The ledger-enforced order: class first, then FIFO by requestedAt, then intent id.
+type OrderKey = (OpClass, Time, Text)
+
+-- | Key of an intent item.
+intentOrderKey : PoolIntent -> OrderKey
+intentOrderKey i = (opClass i.op, i.requestedAt, i.intentId)
+
+-- | Key of the housekeeping item at position `index` of the batch. Deviation: the index
+-- is zero-padded to 4 digits ("~hk0007"), so that the TEXT order equals the numeric
+-- order for up to 10,000 items (the spec's `"~hk" <> show i` puts "~hk10" before "~hk2").
+housekeepingOrderKey : Time -> Int -> OrderKey
+housekeepingOrderKey batchTime index =
+  let digits = show index
+  in (ClsHousekeeping, batchTime, "~hk" <> T.implode (replicate (max 0 (4 - T.length digits)) "0") <> digits)
+
+-- =======================================================================================
+-- Helpers
+-- =======================================================================================
+
+-- | Cash-holding lists are merged into one holding when they grow beyond this size, which
+-- keeps the hot `PoolLedger` contract small (b.9.7 hot-state note).
+maxCashCids : Int
+maxCashCids = 4
+
+-- | The kernel's view of a pool: its ledger plus its treasury book.
+poolStateOf : PoolLedger -> TreasuryLedger -> PoolState
+poolStateOf l t = PoolState with market = l.market; vault = l.vault; treasury = t.state
+
+-- | Hard failure with the category of the b.4 error table.
+failC : Text -> [(Text, Text)] -> Update a
+failC name meta = labsFailM name (categoryOf name) meta
+
+-- | Everything that stays fixed during one batch.
+data Env = Env with
+    ledger : PoolLedger
+    cfg : PoolConfigData
+    params : PoolParams
+    args : BatchArgs
+    mode : BatchMode
+    quote : Either Rejection Quote
+    freeze : FreezeList
+
+-- | A position as the batch sees it: the contract it came from (None until created), its
+-- current state and whether it must be written at the end of the batch.
+data PosEntry = PosEntry with
+    cid : Optional (ContractId LoanPosition)
+    borrower : Party
+    positionId : Text
+    state : PositionState
+    dirty : Bool
+  deriving (Eq, Show)
+
+-- | The state threaded through the fold.
+data Acc = Acc with
+    st : PoolState
+    positions : Map.Map (Party, Text) PosEntry
+    poolCash : [ContractId Holding]
+    treasuryCash : [ContractId Holding]
+    outcomes : [ItemOutcome]
+    counts : Map.Map Party Int                 -- ^ intents seen per requester (quota)
+    settleRan : Bool
+
+-- | An item after the pre-pass (the intent is fetched once).
+data Resolved
+  = RIntent with
+      intentCid : ContractId PoolIntent
+      intent : PoolIntent
+      positionCid : Optional (ContractId LoanPosition)
+      payoutPreapproval : Optional (ContractId AnyPreapproval)
+  | RBid with
+      bidCid : ContractId StandingBid
+      bid : StandingBid
+      borrower : Party
+      bidPositionCid : ContractId LoanPosition
+      seizeHours : Numeric 18
+  | RHousekeeping with
+      index : Int
+      hk : Housekeeping
+
+-- | The cash movements of one filled item, in atoms.
+data Flow = Flow with
+    inPool : Atom                 -- ^ executed allocation credited to the pool list
+    inTreasury : Atom             -- ^ executed allocation credited to the treasury list
+    outPool : Atom                -- ^ paid to the requester from the pool list
+    outTreasury : Atom            -- ^ paid to the requester from the treasury list
+    licence : Atom                -- ^ paid to Petahour from the treasury list
+    cashIn : [ContractId Holding] -- ^ the holdings the allocation produced
+    payee : Optional (Party, ContractId AnyPreapproval)
+    reference : Text
+
+-- =======================================================================================
+-- The batch
+-- =======================================================================================
+
+-- | Run one batch over ledger `l` (already archived by the calling consuming choice).
+-- `escape` forces Strict mode and exactly one item.
+runBatch : PoolLedger -> BatchArgs -> Bool -> Update BatchResult
+runBatch l args escape = do
+  -- 1. configuration, clock, sequence, size
+  cfgC <- fetch l.configCid
+  let cfg = cfgC.config
+      t = args.batchTime
+      nItems = length args.items
+  labsRequireC (cfgC.ops == l.ops && cfg.poolId == l.poolId) "PoolMismatch" [("reason", "foreignConfig")]
+  assertWholeSeconds t
+  requireLedgerTimeNear t
+  labsRequireC (t >= l.lastBatchAt) "TimeRegression"
+    [("batchTime", show (microsOf t)), ("lastBatchAt", show (microsOf l.lastBatchAt))]
+  labsRequireC (args.expectedSeq == l.batchSeq) "SeqMismatch"
+    [("expected", show args.expectedSeq), ("actual", show l.batchSeq)]
+  labsRequireC (nItems <= cfg.maxItems) "BatchTooLarge"
+    [("items", show nItems), ("max", show cfg.maxItems)]
+  when escape $
+    labsRequireC (nItems == 1) "BatchTooLarge" [("items", show nItems), ("max", "1"), ("reason", "escape")]
+  let mode = if escape then Strict else args.mode
+  -- 2. pre-pass: fetch the intents and check the order
+  resolved <- forA (zip [0 .. nItems - 1] args.items) (resolveItem l)
+  let keys = map (orderKeyOf t) resolved
+  forA_ (zip3 [1 .. nItems - 1] keys (drop 1 keys)) \(i, prev, cur) ->
+    labsRequireC (prev <= cur) "BatchOrderViolation"
+      [("index", show i), ("previous", showKey prev), ("current", showKey cur)]
+  -- 3. oracle, freeze list, treasury
+  oracleCfg <- fetch cfg.oracleCfgCid
+  quote <- fetchQuote args.feedCid oracleCfg t
+  freeze <- fetch args.freezeCid
+  labsRequireC (freeze.compliance == l.compliance && freeze.ops == l.ops) "PoolMismatch" [("reason", "foreignFreezeList")]
+  tl <- fetch args.treasuryCid
+  labsRequireC (tl.ops == l.ops && tl.poolId == l.poolId) "PoolMismatch" [("reason", "foreignTreasury")]
+  -- 4. fold over the items
+  let env = Env with ledger = l; cfg; params = poolParamsOf cfg; args; mode; quote; freeze
+      acc0 = Acc with
+        st = poolStateOf l tl
+        positions = Map.empty
+        poolCash = l.poolCashCids
+        treasuryCash = tl.cashCids
+        outcomes = []
+        counts = Map.empty
+        settleRan = False
+  acc <- foldlA (runItem env) acc0 resolved
+  -- 5. write each touched position once
+  forA_ (Map.values acc.positions) \e ->
+    when e.dirty $ case e.cid of
+      Some c -> do
+        _ <- exercise c LoanPosition_Apply with next = e.state
+        pure ()
+      None -> failC "PoolMismatch" [("reason", "positionWithoutContract"), ("positionId", e.positionId)]
+  -- 6. consolidate the cash lists and check the reserve (hard)
+  poolCash <- consolidate env acc.poolCash
+  treasuryCash <- consolidate env acc.treasuryCash
+  poolHeld <- cashTotal env poolCash
+  let poolBook = atomsToUsd (acc.st.vault.idle + acc.st.market.marketCash)
+  labsRequireC (poolHeld == poolBook) "ReserveMismatch"
+    [("book", "pool"), ("holdings", show poolHeld), ("tracked", show poolBook)]
+  treasuryHeld <- cashTotal env treasuryCash
+  let treasuryBook = atomsToUsd acc.st.treasury.cash
+  labsRequireC (treasuryHeld == treasuryBook) "ReserveMismatch"
+    [("book", "treasury"), ("holdings", show treasuryHeld), ("tracked", show treasuryBook)]
+  treasuryCid <-
+    if acc.st.treasury /= tl.state || treasuryCash /= tl.cashCids
+      then exercise args.treasuryCid TreasuryLedger_Replace with state' = acc.st.treasury; cashCids' = treasuryCash
+      else pure args.treasuryCid
+  -- 7. the read-only satellites (b.9.11): refreshed when a settlement ran (the spec's
+  --    rule) or when a loss was booked (so that a liquidation's bad debt is visible to
+  --    snapshot readers in the very batch that booked it, T-FLY-10). Deviation (additive).
+  let newSeq = l.batchSeq + 1
+      lossBooked = acc.st.market.badDebtTotal /= l.market.badDebtTotal
+  satellites <- case args.satellites of
+    Some sats | acc.settleRan || lossBooked ->
+      Some <$> refreshSatellites env.params l.ops l.poolId sats acc.st t newSeq
+    other -> pure other
+  -- 8. the successor
+  ledgerCid <- create l with
+    market = acc.st.market
+    vault = acc.st.vault
+    poolCashCids = poolCash
+    batchSeq = newSeq
+    lastBatchAt = t
+  pure BatchResult with ledgerCid; treasuryCid; newSeq; outcomes = acc.outcomes; satellites
+
+-- | Pre-pass for one item: an intent is fetched (it must belong to this pool and ops).
+resolveItem : PoolLedger -> (Int, BatchItem) -> Update Resolved
+resolveItem l (index, item) = case item of
+  ItemIntent {intentCid, positionCid, payoutPreapproval} -> do
+    i <- fetch intentCid
+    labsRequireC (i.ops == l.ops && i.poolId == l.poolId) "PoolMismatch"
+      [("reason", "foreignIntent"), ("intentId", i.intentId)]
+    pure RIntent with intentCid; intent = i; positionCid; payoutPreapproval
+  ItemBidFill {bidCid, borrower, bidPositionCid, seizeHours} -> do
+    b <- fetch bidCid
+    labsRequireC (b.ops == l.ops && b.poolId == l.poolId) "PoolMismatch"
+      [("reason", "foreignBid"), ("bidId", b.bidId)]
+    pure RBid with bidCid; bid = b; borrower; bidPositionCid; seizeHours
+  ItemHousekeeping {hk} -> pure RHousekeeping with index; hk
+
+orderKeyOf : Time -> Resolved -> OrderKey
+orderKeyOf t r = case r of
+  RIntent {intent} -> intentOrderKey intent
+  RBid {bid} -> (ClsLiquidation, bid.createdAt, bidOrderRef bid)
+  RHousekeeping {index} -> housekeepingOrderKey t index
+
+showKey : OrderKey -> Text
+showKey (c, t, ref) = show c <> "/" <> show (microsOf t) <> "/" <> ref
+
+runItem : Env -> Acc -> Resolved -> Update Acc
+runItem env acc r = case r of
+  RIntent {intentCid, intent, positionCid, payoutPreapproval} ->
+    runIntent env acc intentCid intent positionCid payoutPreapproval
+  RBid {bidCid, bid, borrower, bidPositionCid, seizeHours} -> runBid env acc bidCid bid borrower bidPositionCid seizeHours
+  RHousekeeping {index, hk} -> runHousekeeping env acc index hk
+
+-- | Close a refused item. Hard ids and Strict mode abort the transaction; otherwise the
+-- intent (if any) is rejected (its allocation cancelled) and the refusal recorded.
+rejectItem : Env -> Acc -> Optional (ContractId PoolIntent) -> Text -> Rejection -> Update Acc
+rejectItem env acc intentCid ref rej
+  | isHardRejection rej || env.mode == Strict = labsFailM rej.errorId (categoryOf rej.errorId) rej.meta
+  | otherwise = do
+      forA_ intentCid \c -> exercise c PoolIntent_Reject with rejection = rej; batchRef = env.args.batchRef
+      pure acc with outcomes = acc.outcomes ++ [Rejected with ref; rejection = rej]
+
+-- ---------------------------------------------------------------------------------------
+-- Intent items
+-- ---------------------------------------------------------------------------------------
+
+runIntent : Env -> Acc -> ContractId PoolIntent -> PoolIntent -> Optional (ContractId LoanPosition)
+         -> Optional (ContractId AnyPreapproval) -> Update Acc
+runIntent env acc intentCid i positionCid payoutPreapproval = do
+  let t = env.args.batchTime
+      ref = i.intentId
+      n = fromOptional 0 (Map.lookup i.requester acc.counts) + 1
+      acc1 = acc with counts = Map.insert i.requester n acc.counts
+      softReject = rejectItem env acc1 (Some intentCid) ref
+  if n > env.cfg.maxPerRequester
+    then softReject (Rejection (labsId "IntentQuotaExceeded")
+           [("requester", partyToText i.requester), ("max", show env.cfg.maxPerRequester)])
+    else if i.deadline < t
+      then softReject (Rejection (labsId "IntentExpired")
+             [("deadline", show (microsOf i.deadline)), ("batchTime", show (microsOf t))])
+      else runAccepted env acc1 intentCid i positionCid payoutPreapproval
+
+-- | An intent within quota and deadline: gather its inputs, run the kernel, fill or refuse.
+runAccepted : Env -> Acc -> ContractId PoolIntent -> PoolIntent -> Optional (ContractId LoanPosition)
+           -> Optional (ContractId AnyPreapproval) -> Update Acc
+runAccepted env acc1 intentCid i positionCid payoutPreapproval = do
+    let t = env.args.batchTime
+        softReject = rejectItem env acc1 (Some intentCid) i.intentId
+    gathered <- gatherInputs env i
+    case gathered of
+      Left rej -> softReject rej
+      Right (hs, rs) -> do
+        entry <- resolvePosition env acc1 i positionCid
+        let eligible = not (Set.member i.requester env.freeze.frozen)
+                         && optional False (\u -> t <= u) i.eligibleUntil
+            ctx = StepCtx with
+              params = env.params
+              now = t
+              requester = Some i.requester
+              requesterEligible = eligible
+              requestedAt = i.requestedAt
+              quote = env.quote
+              curator = env.cfg.curator
+              treasury = env.cfg.treasury
+            pos0 = optional emptyPosition (\e -> e.state) entry
+        case step ctx acc1.st pos0 (toPureOp i.op hs rs) of
+          Left rej -> softReject rej
+          Right (s1, pos1, plan) -> fillIntent env acc1 intentCid i entry payoutPreapproval s1 pos1 plan
+
+-- | Fetch the holdings and receipts an intent lists. Soft CashInputMismatch when one is
+-- listed twice, belongs to another pool, or comes from another receipt registry.
+gatherInputs : Env -> PoolIntent -> Update (Either Rejection ([HoldingIn], [ReceiptIn]))
+gatherInputs env i = do
+  let hcids = opHoldingCids i.op
+      rcids = opReceiptCids i.op
+      l = env.ledger
+  if not (unique hcids && unique rcids)
+    then pure (reject "CashInputMismatch" [("reason", "duplicateInput"), ("intentId", i.intentId)])
+    else do
+      hs <- forA hcids fetch
+      rs <- forA rcids fetch
+      pure do
+        forA_ hs \h -> rejectWhen (h.ops /= l.ops || h.poolId /= l.poolId) "CashInputMismatch"
+          [("reason", "foreignHolding"), ("intentId", i.intentId)]
+        forA_ rs \r -> rejectWhen (r.registry /= l.ops) "CashInputMismatch"
+          [("reason", "receiptOfAnotherRegistry"), ("receiptId", r.receiptId)]
+        pure (map holdingIn hs, map receiptIn rs)
+
+holdingIn : TrancheHolding -> HoldingIn
+holdingIn h = HoldingIn with
+  owner = h.owner; tranche = h.tranche; generation = h.generation; shares = sharesToAtoms h.shares
+
+receiptIn : WarehouseReceipt -> ReceiptIn
+receiptIn r = ReceiptIn with owner = r.owner; lot = lotOf r
+
+-- | The position an intent touches: from this batch's cache, else from `positionCid`
+-- (checked to be this pool's position of the right borrower), else a fresh empty one.
+resolvePosition : Env -> Acc -> PoolIntent -> Optional (ContractId LoanPosition) -> Update (Optional PosEntry)
+resolvePosition env acc i = resolvePositionRef env acc (opPositionRef i.requester i.op)
+
+-- | `resolvePosition` for an explicit (borrower, positionId) reference.
+resolvePositionRef : Env -> Acc -> Optional (Party, Text) -> Optional (ContractId LoanPosition) -> Update (Optional PosEntry)
+resolvePositionRef env acc ref positionCid = case ref of
+  None -> pure None
+  Some (borrower, pid) -> case Map.lookup (borrower, pid) acc.positions of
+    Some e -> do
+      case (positionCid, e.cid) of
+        (Some c, Some c0) | c /= c0 -> failC "PoolMismatch" [("reason", "stalePositionCid"), ("positionId", pid)]
+        _ -> pure ()
+      pure (Some e)
+    None -> case positionCid of
+      None -> pure (Some PosEntry with cid = None; borrower; positionId = pid; state = emptyPosition; dirty = False)
+      Some c -> do
+        p <- fetch c
+        labsRequireC (p.ops == env.ledger.ops && p.poolId == env.ledger.poolId && p.borrower == borrower && p.positionId == pid)
+          "PoolMismatch" [("reason", "foreignPosition"), ("positionId", pid)]
+        st <- positionStateOf p
+        pure (Some PosEntry with cid = Some c; borrower; positionId = pid; state = st; dirty = False)
+
+-- | Perform an accepted intent: release lots, fill, track the position, move cash.
+fillIntent : Env -> Acc -> ContractId PoolIntent -> PoolIntent -> Optional PosEntry
+          -> Optional (ContractId AnyPreapproval) -> PoolState -> PositionState -> FillPlan -> Update Acc
+fillIntent env acc intentCid i entry payoutPreapproval s1 pos1 plan = do
+  let out = plan.payout + plan.refund
+  when (out > 0.0 && isNone payoutPreapproval) $
+    failC "CashInputMismatch" [("reason", "missingPayoutPreapproval"), ("intentId", i.intentId)]
+  -- 1. released lots leave their liens (a partial release leaves a remainder lien)
+  keptLots <- foldlA releaseLot pos1.lots plan.released
+  let posR = pos1 with lots = keptLots
+      creates = case entry of
+        Some e -> isNone e.cid && e.borrower == i.requester && posR /= emptyPosition
+        None -> False
+  -- 2. requester-side effects
+  outcome <- exercise intentCid PoolIntent_Fill with
+    plan
+    batchRef = env.args.batchRef
+    newPosition = if creates then Some posR else None
+  labsRequireC (length outcome.pledgedCids == length plan.postedLots) "NegativeState"
+    [("reason", "pledgeCount"), ("intentId", i.intentId)]
+  let pos2 = posR with lots = posR.lots ++ zip outcome.pledgedCids plan.postedLots
+  -- 3. the position cache
+  positions <- case entry of
+    None -> pure acc.positions
+    Some e
+      | creates ->
+          pure (Map.insert (e.borrower, e.positionId) (e with cid = outcome.positionCid; state = pos2; dirty = False) acc.positions)
+      | pos2 == e.state -> pure (Map.insert (e.borrower, e.positionId) e acc.positions)
+      | isNone e.cid -> failC "PoolMismatch" [("reason", "positionCidRequired"), ("positionId", e.positionId)]
+      | otherwise -> pure (Map.insert (e.borrower, e.positionId) (e with state = pos2; dirty = True) acc.positions)
+  -- 4. cash
+  let a = if isSome i.allocationCid then plan.assetsIn else 0.0
+      toTreasury = case i.op of
+        OpTreasuryFund {} -> True
+        _ -> False
+      fromTreasury = case i.op of
+        OpTreasuryWithdraw {} -> True
+        _ -> False
+      flow = Flow with
+        inPool = if toTreasury then 0.0 else a
+        inTreasury = if toTreasury then a else 0.0
+        outPool = if fromTreasury then 0.0 else out
+        outTreasury = if fromTreasury then out else 0.0
+        licence = plan.licencePaid
+        cashIn = outcome.cashInCids
+        payee = fmap (\pa -> (i.requester, pa)) payoutPreapproval
+        reference = env.args.batchRef <> ":" <> i.intentId
+  (poolCash, treasuryCash) <- routeCash env acc.st s1 flow (acc.poolCash, acc.treasuryCash)
+  pure acc with
+    st = s1
+    positions
+    poolCash
+    treasuryCash
+    outcomes = acc.outcomes ++ [Filled with ref = i.intentId; outcome]
+    settleRan = acc.settleRan || s1.vault.lastSettled /= acc.st.vault.lastSettled
+
+-- | Release one lot from its lien (registry = ops). On a partial release the kernel kept
+-- the old lien id with the remaining hours; the ledger archived it and created the
+-- remainder lien `<receiptId>/2`, so the kept entry is re-pointed to the remainder.
+releaseLot : [(ContractId PledgedReceipt, PledgedLot)] -> LotRelease -> Update [(ContractId PledgedReceipt, PledgedLot)]
+releaseLot lots rel = do
+  (lot, rest) <- exercise rel.pledgedCid Pledged_Release with hours = rel.lot.hours
+  labsRequireC (lot == rel.lot && isNone rest == rel.whole) "NegativeState"
+    [("reason", "releasedLotMismatch"), ("receiptId", rel.lot.receiptId)]
+  pure $ case rest of
+    None -> lots
+    Some restCid ->
+      map (\(c, l) -> if c == rel.pledgedCid then (restCid, l with receiptId = splitId l.receiptId 2) else (c, l)) lots
+
+-- ---------------------------------------------------------------------------------------
+-- Standing-bid items (b.12)
+-- ---------------------------------------------------------------------------------------
+
+-- | Fill one standing bid against `borrower`'s position. Soft refusals (Lenient mode
+-- records them and goes on; the bid stays active):
+--   bid expired (expiresAt < batchTime)              -> IntentExpired (reason bidExpired)
+--   first funding leg not a valid registry allocation -> AllocationMismatch
+--   the liquidator not credentialed / frozen         -> NotEligible (in the kernel)
+--   kernel liquidation refusals                      -> PositionHealthy, StalePrice,
+--                                                       SlippageExceeded (maxRepayPerFill)
+--   repaid / seized hours above maxPricePerHour      -> SlippageExceeded (reason pricePerHour)
+runBid : Env -> Acc -> ContractId StandingBid -> StandingBid -> Party -> ContractId LoanPosition -> Numeric 18 -> Update Acc
+runBid env acc bidCid b borrower positionCid seizeHours = do
+  let t = env.args.batchTime
+      ref = bidOrderRef b
+      softReject = rejectItem env acc None ref
+  if b.expiresAt < t
+    then softReject (Rejection (labsId "IntentExpired")
+           [("reason", "bidExpired"), ("bidId", b.bidId), ("expiresAt", show (microsOf b.expiresAt))])
+    else do
+      legOk <- checkBidLeg env b
+      case legOk of
+        Left rej -> softReject rej
+        Right () -> do
+          eligible <- bidEligible env b
+          p <- fetch positionCid
+          labsRequireC (p.ops == env.ledger.ops && p.poolId == env.ledger.poolId && p.borrower == borrower)
+            "PoolMismatch" [("reason", "foreignPosition"), ("positionId", p.positionId)]
+          entry <- resolvePositionRef env acc (Some (borrower, p.positionId)) (Some positionCid)
+          let ctx = StepCtx with
+                params = env.params
+                now = t
+                requester = Some b.liquidator
+                requesterEligible = eligible
+                requestedAt = b.createdAt
+                quote = env.quote
+                curator = env.cfg.curator
+                treasury = env.cfg.treasury
+              pos0 = optional emptyPosition (\e -> e.state) entry
+              op = PLiquidate with seizeHourAtoms = hoursToAtoms seizeHours; maxRepay = usdToAtoms b.maxRepayPerFill
+          case step ctx acc.st pos0 op >>= priceLimit b of
+            Left rej -> softReject rej
+            Right (s1, pos1, plan) -> fillBid env acc ref bidCid b entry s1 pos1 plan
+
+-- | The bid's price limit: repaid / seizedHours <= maxPricePerHour, in atoms
+-- (repaid x 1e18 <= maxPrice atoms x seized hour atoms).
+priceLimit : StandingBid -> (PoolState, PositionState, FillPlan) -> Either Rejection (PoolState, PositionState, FillPlan)
+priceLimit b r@(_, _, plan) =
+  if plan.repaid * 1000000000000000000.0 <= usdToAtoms b.maxPricePerHour * plan.seizedHourAtoms
+    then Right r
+    else reject "SlippageExceeded"
+           [ ("reason", "pricePerHour"), ("repaid", show plan.repaid), ("seizedHourAtoms", show plan.seizedHourAtoms)
+           , ("maxPricePerHour", show b.maxPricePerHour) ]
+
+-- | The liquidator's eligibility at batch time: its own credential from the pool's pinned
+-- compliance party, not expired, and not frozen.
+bidEligible : Env -> StandingBid -> Update Bool
+bidEligible env b = do
+  cred <- fetch b.credentialCid
+  let t = env.args.batchTime
+  pure (cred.compliance == env.ledger.compliance && cred.ops == env.ledger.ops && cred.member == b.liquidator
+          && t <= cred.kycExpiry && not (Set.member b.liquidator env.freeze.frozen))
+
+-- | The first funding leg must be the cash registry's own allocation (its admin signs it)
+-- of exactly `maxRepayPerFill` from the liquidator to labs-ops, executable by labs-ops
+-- and still inside its settlement window.
+checkBidLeg : Env -> StandingBid -> Update (Either Rejection ())
+checkBidLeg env b = case b.allocationCids of
+  [] -> pure (reject "AllocationMismatch" [("reason", "bidExhausted"), ("bidId", b.bidId)])
+  (leg :: _) -> do
+    a <- fetch leg
+    let v = view a
+        tl = v.allocation.transferLeg
+        st = v.allocation.settlement
+        ops = env.ledger.ops
+        bad reason = reject "AllocationMismatch" [("reason", reason), ("bidId", b.bidId)]
+    pure $
+      if env.cfg.cashInstrument.admin `notElem` signatory a then bad "notRegistryAllocation"
+      else if st.executor /= ops then bad "executor"
+      else if tl.receiver /= ops then bad "receiver"
+      else if tl.sender /= b.liquidator then bad "sender"
+      else if tl.instrumentId /= env.cfg.cashInstrument then bad "instrument"
+      else if tl.amount /= b.maxRepayPerFill then bad "amount"
+      else if st.settleBefore < env.args.batchTime then bad "settleBefore"
+      else Right ()
+
+-- | Perform an accepted bid fill: release the seized lots, fill the bid (execute the
+-- first leg, create the liquidator's receipts), update the borrower's position (written
+-- once at the end of the batch through `LoanPosition_Apply`, controller ops), and refund
+-- the unused part of the leg to the liquidator.
+fillBid : Env -> Acc -> Text -> ContractId StandingBid -> StandingBid -> Optional PosEntry
+       -> PoolState -> PositionState -> FillPlan -> Update Acc
+fillBid env acc ref bidCid b entry s1 pos1 plan = do
+  keptLots <- foldlA releaseLot pos1.lots plan.released
+  let pos2 = pos1 with lots = keptLots
+  (_, outcome) <- exercise bidCid StandingBid_Fill with plan; batchRef = env.args.batchRef
+  positions <- case entry of
+    None -> failC "PoolMismatch" [("reason", "positionRequired"), ("ref", ref)]
+    Some e
+      | pos2 == e.state -> pure (Map.insert (e.borrower, e.positionId) e acc.positions)
+      | otherwise -> pure (Map.insert (e.borrower, e.positionId) (e with state = pos2; dirty = True) acc.positions)
+  let flow = Flow with
+        inPool = plan.assetsIn; inTreasury = 0.0
+        outPool = plan.payout + plan.refund; outTreasury = 0.0
+        licence = plan.licencePaid; cashIn = outcome.cashInCids
+        payee = Some (b.liquidator, b.refundPreapproval)
+        reference = env.args.batchRef <> ":" <> ref
+  (poolCash, treasuryCash) <- routeCash env acc.st s1 flow (acc.poolCash, acc.treasuryCash)
+  pure acc with
+    st = s1
+    positions
+    poolCash
+    treasuryCash
+    outcomes = acc.outcomes ++ [Filled with ref; outcome]
+    settleRan = acc.settleRan || s1.vault.lastSettled /= acc.st.vault.lastSettled
+
+-- ---------------------------------------------------------------------------------------
+-- Housekeeping items
+-- ---------------------------------------------------------------------------------------
+
+runHousekeeping : Env -> Acc -> Int -> Housekeeping -> Update Acc
+runHousekeeping env acc index hk = do
+  let t = env.args.batchTime
+      ref = "hk:" <> show index
+      l = env.ledger
+      ctx = StepCtx with
+        params = env.params
+        now = t
+        requester = None
+        requesterEligible = False
+        requestedAt = t
+        quote = env.quote
+        curator = env.cfg.curator
+        treasury = env.cfg.treasury
+  gathered <- case hk of
+    HkSettle -> pure (Right (PSettle, []))
+    HkPayLicence -> pure (Right (PPayLicence, []))
+    HkClearWorthless -> pure (Right (PClearWorthless, []))
+    HkBurnStale cids ->
+      if not (unique cids)
+        then pure (reject "CashInputMismatch" [("reason", "duplicateInput"), ("ref", ref)])
+        else do
+          hs <- forA cids fetch
+          pure do
+            forA_ hs \h -> rejectWhen (h.ops /= l.ops || h.poolId /= l.poolId) "CashInputMismatch"
+              [("reason", "foreignHolding"), ("ref", ref)]
+            pure (PBurnStale (map holdingIn hs), cids)
+  case gathered of
+    Left rej -> rejectItem env acc None ref rej
+    Right (op, staleCids) -> case step ctx acc.st emptyPosition op of
+      Left rej -> rejectItem env acc None ref rej
+      Right (s1, _, plan) -> do
+        forA_ staleCids \c -> exercise c TrancheHolding_BurnStale with currentGeneration = s1.vault.flGeneration
+        let flow = Flow with
+              inPool = 0.0; inTreasury = 0.0; outPool = 0.0; outTreasury = 0.0
+              licence = plan.licencePaid; cashIn = []; payee = None
+              reference = env.args.batchRef <> ":" <> ref
+        (poolCash, treasuryCash) <- routeCash env acc.st s1 flow (acc.poolCash, acc.treasuryCash)
+        pure acc with
+          st = s1
+          poolCash
+          treasuryCash
+          outcomes = acc.outcomes ++ [Filled with ref; outcome = outcomeOfPlan plan]
+          settleRan = acc.settleRan || s1.vault.lastSettled /= acc.st.vault.lastSettled
+
+-- ---------------------------------------------------------------------------------------
+-- Cash
+-- ---------------------------------------------------------------------------------------
+
+-- | Move the USDCx holdings of one item so that both lists keep matching their book (see
+-- the module header). Returns the new (pool, treasury) lists.
+routeCash : Env -> PoolState -> PoolState -> Flow -> ([ContractId Holding], [ContractId Holding])
+         -> Update ([ContractId Holding], [ContractId Holding])
+routeCash env s0 s1 f (pool0, treasury0) = do
+  let ops = env.ledger.ops
+      dPool = (s1.vault.idle + s1.market.marketCash) - (s0.vault.idle + s0.market.marketCash)
+      dTreasury = s1.treasury.cash - s0.treasury.cash
+      x = f.inPool - f.outPool - dPool
+  labsRequireC (dTreasury == f.inTreasury - f.outTreasury - f.licence + x) "ReserveMismatch"
+    [ ("book", "treasuryFlow"), ("reference", f.reference), ("delta", show dTreasury)
+    , ("expected", show (f.inTreasury - f.outTreasury - f.licence + x)) ]
+  -- cash in
+  let (pool1, treasury1) =
+        if f.inTreasury > 0.0 then (pool0, treasury0 ++ f.cashIn) else (pool0 ++ f.cashIn, treasury0)
+  -- internal move between the two books (ops to ops)
+  (pool2, treasury2) <-
+    if x > 0.0 then do
+      (recv, change) <- payFrom env pool1 x ops env.cfg.opsPreapprovalCid (f.reference <> ":toTreasury")
+      pure (change, treasury1 ++ [recv])
+    else if x < 0.0 then do
+      (recv, change) <- payFrom env treasury1 (negate x) ops env.cfg.opsPreapprovalCid (f.reference <> ":toPool")
+      pure (pool1 ++ [recv], change)
+    else pure (pool1, treasury1)
+  -- payouts to the requester
+  pool3 <- payOut env f f.outPool pool2
+  treasury3 <- payOut env f f.outTreasury treasury2
+  -- the licence, from the treasury book to Petahour
+  treasury4 <-
+    if f.licence > 0.0 then do
+      (_, change) <- payFrom env treasury3 f.licence env.cfg.petahour env.args.petahourPreapproval (f.reference <> ":licence")
+      pure change
+    else pure treasury3
+  pure (pool3, treasury4)
+
+-- | Pay `amount` to the item's payee from `inputs`; returns the change.
+payOut : Env -> Flow -> Atom -> [ContractId Holding] -> Update [ContractId Holding]
+payOut env f amount inputs
+  | amount <= 0.0 = pure inputs
+  | otherwise = case f.payee of
+      None -> failC "CashInputMismatch" [("reason", "missingPayoutPreapproval"), ("reference", f.reference)]
+      Some (receiver, pa) -> do
+        (_, change) <- payFrom env inputs amount receiver pa f.reference
+        pure change
+
+-- | A preapproved transfer from labs-ops's holdings `inputs` (all archived; the change
+-- comes back as at most one holding). Returns (receiver's holding, change).
+payFrom : Env -> [ContractId Holding] -> Atom -> Party -> ContractId AnyPreapproval -> Text
+       -> Update (ContractId Holding, [ContractId Holding])
+payFrom env inputs amount receiver preapprovalCid reference = do
+  r <- exercise env.cfg.cashRegistryCid CashRegistry_TransferPreapproved with
+    sender = env.ledger.ops
+    receiver
+    amount = atomsToUsd amount
+    inputs
+    preapprovalCid
+    reference
+  pure (r.receiverHoldingCid, r.senderChangeCids)
+
+-- | Merge a cash list into one holding when it has more than `maxCashCids` entries.
+consolidate : Env -> [ContractId Holding] -> Update [ContractId Holding]
+consolidate env cids
+  | length cids <= maxCashCids = pure cids
+  | otherwise = do
+      total <- cashTotal env cids
+      (recv, change) <- payFrom env cids (usdToAtoms total) env.ledger.ops env.cfg.opsPreapprovalCid
+                          (env.args.batchRef <> ":merge")
+      pure (recv :: change)
+
+-- | Sum of the holdings' amounts; each must be an unlocked holding of labs-ops in the
+-- pool's cash instrument (labs/ReserveMismatch otherwise).
+cashTotal : Env -> [ContractId Holding] -> Update Decimal
+cashTotal env cids = do
+  amounts <- forA cids \c -> do
+    h <- fetch c
+    let v = view h
+    labsRequireC (v.owner == env.ledger.ops && v.instrumentId == env.cfg.cashInstrument && isNone v.lock)
+      "ReserveMismatch" [("reason", "foreignCashHolding")]
+    pure v.amount
+  pure (sum amounts)

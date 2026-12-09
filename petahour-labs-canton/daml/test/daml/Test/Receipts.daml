@@ -1,0 +1,527 @@
+-- | T-RCP (BUILD_SPEC c.2): warehouse receipts, the physical-capacity cap and direct pledge
+-- (security controls SC-06, SC-07, SC-08). Port of the Solidity `ReceiptTest` (10) plus
+-- the Canton additions (5).
+--
+-- The capacity setup of the Solidity tests: a passport with `gpuCount 1` and
+-- `expiry = mintTime + 80 h`, so the physical capacity is exactly 80 GPU-hours.
+--
+-- Canton / Daml concepts exercised here:
+--   * The issuer's single choice runs every check on the ledger, in Solidity order; a
+--     test can therefore pin both the error id and which check fires first.
+--   * Allocator instead of keys: `PassportIndex` -> one `CapacityRegistry` per passport,
+--     updated by archive-and-replace (encumbered hours never decrease: edge 1 parity).
+--   * Two-signatory assets: a receipt (and a pledged lien) is signed by labs-ops and the
+--     owner. Pool code provides both authorities; here a test-only template (`PledgeProbe`,
+--     signed by ops and the owner) stands in for the pool's intent fill.
+--   * Escrowed offers: offering a receipt archives it, so an offered receipt cannot also
+--     be pledged or split.
+--
+-- Through the pool (section at the end, added by the integration stage): T-RCP-01 and
+-- T-RCP-02 post and withdraw a receipt with real intents and batches (their lien mechanics
+-- are also pinned in isolation by `t_rcp_x3` and `t_rcp_x4`), T-RCP-06 submits a deposit
+-- with `credentialCid = None`, and T-RCP-10 / T-RCP-15 hit the posting checks inside a
+-- batch (the pure checks are pinned by `t_rcp_x6`).
+module Test.Receipts where
+
+import Daml.Script
+import qualified DA.Set as Set
+import DA.Optional (isNone, isSome)
+import DA.Time (addRelTime, convertMicrosecondsToRelTime, days)
+
+import Labs.Errors (labsId)
+import Labs.Iface.Holding
+import Labs.Iface.Types
+import Labs.Governance (OpsAction(..))
+import Labs.Membership
+import Labs.Pool.Intent (IntentOp(..))
+import Labs.Pool.Ledger (BatchResult(..), ItemOutcome(..))
+import Labs.Receipts
+import Labs.Types
+import Labs.Units (hoursToAtoms)
+import Petahour.Passport
+import Test.Setup
+
+-- ---------------------------------------------------------------------------------------
+-- Test-only template: the pool's two-party authority
+-- ---------------------------------------------------------------------------------------
+
+-- | Signed by ops and a receipt owner, so its choices have both authorities - exactly what
+-- `PoolIntent_Fill` has in the pool. Only for tests (the test DAR is never uploaded).
+template PledgeProbe
+  with
+    ops : Party
+    owner : Party
+  where
+    signatory ops, owner
+
+    nonconsuming choice PledgeProbe_Pledge : (ContractId PledgedReceipt, PledgedLot)
+      with
+        receiptCid : ContractId WarehouseReceipt
+        poolId : PoolId
+        positionId : Text
+      controller ops
+      do pledgeReceipt ops poolId positionId receiptCid
+
+-- | The pool of the harness (`defaultParams` of c.0).
+harnessPool : PoolId
+harnessPool = PoolId "B200" "2028Q1"
+
+-- | 80 hours in seconds: the capacity window of the Solidity receipt tests.
+eightyHours : Int
+eightyHours = 80 * 3600
+
+-- | setupLabs plus passport "P-RCP" for host1 with ONE GPU (physical 80 h at +80 h).
+-- A function of the party-hint suffix, not a bare `Script` value: `dpm test` would run a
+-- top-level `Script` value as a test of its own.
+rcpWorld : Text -> Script World
+rcpWorld suffix = do
+  w <- setupLabs suffix
+  _ <- newPassport w "P-RCP" w.host1 "B200" 1
+  pure w
+
+-- | A pledge of `receiptCid` (owned by `owner`) into the harness pool, position "p1".
+pledge : World -> Party -> ContractId WarehouseReceipt -> Script (ContractId PledgedReceipt, PledgedLot)
+pledge w owner receiptCid = do
+  probe <- submit (actAs [w.ops, owner]) do createCmd PledgeProbe with ops = w.ops; owner
+  submit w.ops do exerciseCmd probe PledgeProbe_Pledge with receiptCid; poolId = harnessPool; positionId = "p1"
+
+-- ---------------------------------------------------------------------------------------
+-- c.2 tests
+-- ---------------------------------------------------------------------------------------
+
+-- | T-RCP-03: a host without a credential -> NotEligible, and only AFTER the capacity
+-- check (b.8 order: Solidity checks the recipient in `_mint`).
+t_rcp_03_mintToNonAllowlistedReverts : Script ()
+t_rcp_03_mintToNonAllowlistedReverts = script do
+  w <- setupLabs ""
+  host2 <- allocateParty "host2"
+  _ <- newPassport w "P-H2" host2 "B200" 1
+  -- capacity first: 81 h fails on capacity even though the host is not a member
+  a0 <- mintArgs w "P-H2" host2 81 eightyHours
+  expectLabsErrorMeta "ExceedsPhysicalCapacity" [("requested", "81"), ("available", "80")] (tryMint w a0)
+  -- within capacity: refused on eligibility
+  a1 <- mintArgs w "P-H2" host2 10 eightyHours
+  expectLabsErrorMeta "NotEligible" [("who", partyToText host2)] (tryMint w a1)
+  (_, cap) <- capacityOf w "P-H2"
+  assertEqual "nothing encumbered" 0 cap.encumberedHours
+
+-- | T-RCP-04: `ReceiptOffer_Accept` by `outsider` -> NotEligible, with a forged credential
+-- (signed by a self-made "compliance" party) or with another member's credential.
+t_rcp_04_transferToNonAllowlistedReverts : Script ()
+t_rcp_04_transferToNonAllowlistedReverts = script do
+  w <- setupLabs ""
+  r <- mintReceipt w w.host1 10 (30 * 86400)
+  offer <- submit w.host1 do exerciseCmd r Receipt_OfferTransfer with newOwner = w.outsider
+  -- (a) forgery: the outsider signs its own credential and freeze list
+  fakeCompliance <- allocateParty "fake-compliance"
+  now <- getTime
+  forged <- submit fakeCompliance do
+    createCmd LabsMember with
+      compliance = fakeCompliance; ops = w.ops; member = w.outsider; tier = Participant
+      caseRef = caseRefOf w.outsider; kycExpiry = addRelTime now (days 365); flags = []; version = 1
+  expectLabsErrorMeta "NotEligible" [("who", partyToText w.outsider), ("reason", "untrustedCredential")]
+    (tryAcceptOffer w w.outsider offer forged [])
+  -- (b) another member's credential, disclosed by compliance
+  anyoneCred <- credentialCidOf w w.anyone
+  Some credD <- queryDisclosure w.compliance anyoneCred
+  expectLabsErrorMeta "NotEligible" [("reason", "credentialOfAnotherParty")]
+    (tryAcceptOffer w w.outsider offer anyoneCred [credD])
+  -- the host takes the receipt back out of escrow
+  back <- submit w.host1 do exerciseCmd offer ReceiptOffer_Withdraw
+  Some rb <- queryContractId w.host1 back
+  assertEqual "back to host1" w.host1 rb.owner
+
+-- | T-RCP-05: a pledged lot has no owner-controlled choice. The original receipt id is
+-- archived (offering it fails: contract not active), and the owner alone cannot archive
+-- the lien (it needs labs-ops's signature too).
+t_rcp_05_pledgedReceiptStaysRestricted : Script ()
+t_rcp_05_pledgedReceiptStaysRestricted = script do
+  w <- setupLabs ""
+  r <- mintReceipt w w.host1 100 (30 * 86400)
+  (lien, _) <- pledge w w.host1 r
+  o <- trySubmit w.host1 (exerciseCmd r Receipt_OfferTransfer with newOwner = w.borrower1)
+  case o of
+    Left _ -> pure ()
+    Right _ -> abort "the pledged receipt's old id must not be offerable"
+  expectAuthorizationFailure "owner archives the lien alone" $
+    trySubmit w.host1 (archiveCmd lien)
+  Some pl <- queryContractId w.host1 lien
+  assertEqual "lien intact" 100.0 pl.gpuHours
+
+-- | T-RCP-07: 81 h on 80 h of physical capacity -> ExceedsPhysicalCapacity
+-- (requested=81, available=80); exactly 80 h is fine.
+t_rcp_07_cannotClaimMoreHoursThanPhysicallyExist : Script ()
+t_rcp_07_cannotClaimMoreHoursThanPhysicallyExist = script do
+  w <- rcpWorld ""
+  a <- mintArgs w "P-RCP" w.host1 81 eightyHours
+  expectLabsErrorMeta "ExceedsPhysicalCapacity" [("requested", "81"), ("available", "80")] (tryMint w a)
+  b <- mintArgs w "P-RCP" w.host1 80 eightyHours
+  _ <- expectOk "80 h" (tryMint w b)
+  pure ()
+
+-- | T-RCP-08: 50 h ok; a second 50 h -> ExceedsPhysicalCapacity (requested=50,
+-- available=30). The registry records 50 encumbered hours and one receipt.
+t_rcp_08_cumulativeReceiptsCannotExceedCapacity : Script ()
+t_rcp_08_cumulativeReceiptsCannotExceedCapacity = script do
+  w <- rcpWorld ""
+  a <- mintArgs w "P-RCP" w.host1 50 eightyHours
+  _ <- expectOk "first 50 h" (tryMint w a)
+  (_, cap) <- capacityOf w "P-RCP"
+  assertEqual "encumbered, issued" (50, 1) (cap.encumberedHours, cap.receiptsIssued)
+  b <- mintArgs w "P-RCP" w.host1 50 eightyHours
+  expectLabsErrorMeta "ExceedsPhysicalCapacity" [("requested", "50"), ("available", "30")] (tryMint w b)
+
+-- | T-RCP-09: `Passport_SetSuspended True` -> NotAttested.
+t_rcp_09_cannotIssueAgainstSuspendedHost : Script ()
+t_rcp_09_cannotIssueAgainstSuspendedHost = script do
+  w <- rcpWorld ""
+  (pcid, _) <- currentPassport w "P-RCP"
+  _ <- submit w.petahourRegistry do exerciseCmd pcid Passport_SetSuspended with flag = True
+  a <- mintArgs w "P-RCP" w.host1 10 eightyHours
+  expectLabsErrorMeta "NotAttested" [("suspended", "True")] (tryMint w a)
+
+-- | T-RCP-11: expiry == mintTime -> BadExpiry.
+t_rcp_11_badExpiry : Script ()
+t_rcp_11_badExpiry = script do
+  w <- rcpWorld ""
+  a <- mintArgs w "P-RCP" w.host1 10 0
+  _ <- expectLabsError "BadExpiry" (tryMint w a)
+  pure ()
+
+-- | T-RCP-12: request sku "H100" against a B200 passport -> SkuMismatch.
+t_rcp_12_skuMismatch : Script ()
+t_rcp_12_skuMismatch = script do
+  w <- rcpWorld ""
+  a <- mintArgs w "P-RCP" w.host1 10 eightyHours
+  expectLabsErrorMeta "SkuMismatch" [("passportSku", "B200"), ("requestSku", "H100")]
+    (tryMint w a with mSku = "H100")
+
+-- | T-RCP-13: bailment hours 40 < requested 50 -> BailmentMismatch; a bailment with a
+-- different expiry -> BailmentMismatch.
+t_rcp_13_bailmentMismatch : Script ()
+t_rcp_13_bailmentMismatch = script do
+  w <- rcpWorld ""
+  a <- mintArgs w "P-RCP" w.host1 50 eightyHours
+  expectLabsErrorMeta "BailmentMismatch" [("bailmentHours", "40"), ("requested", "50")]
+    (tryMint w a with mBailmentHours = 40)
+  _ <- expectLabsError "BailmentMismatch" (tryMint w a with mBailmentExpiry = plusSeconds a.mExpiry 1)
+  _ <- expectOk "matching bailment" (tryMint w a)
+  pure ()
+
+-- | T-RCP-14 [hardened] (H5): an attestation issued 3,601 s before mintTime ->
+-- AttestationStale; 3,600 s is fine. Parity accepts the older one (validUntil only).
+t_rcp_14_attestationFreshness : Script ()
+t_rcp_14_attestationFreshness = script do
+  w <- rcpWorld ""                         -- P-RCP attested at the current time t0
+  _ <- opsVote w (createIssuerAction w Hardened)
+  advance 3600
+  a <- mintArgs w "P-RCP" w.host1 1 eightyHours
+  _ <- expectOk "age 3600 s (Hardened)" (tryMint w a with mMode = Hardened)
+  advance 1
+  b <- mintArgs w "P-RCP" w.host1 1 eightyHours
+  expectLabsErrorMeta "AttestationStale" [("age", "3601"), ("maxAge", "3600")] (tryMint w b with mMode = Hardened)
+  _ <- expectOk "age 3601 s (Parity)" (tryMint w b)
+  pure ()
+
+-- ---------------------------------------------------------------------------------------
+-- Extra tests (no c.2 id): effects, time, pledge / release / split, posting checks
+-- ---------------------------------------------------------------------------------------
+
+-- | Effects of a mint: the receipt (two signatories, CIP-56 holding view), the capacity
+-- successor, the consumed request.
+t_rcp_x1_mintEffectsAndHoldingView : Script ()
+t_rcp_x1_mintEffectsAndHoldingView = script do
+  w <- setupLabs ""
+  a <- mintArgs w passportP1 w.host1 100 (30 * 86400)
+  rcid <- expectOk "mint" (tryMint w a)
+  Some r <- queryContractId w.host1 rcid
+  assertEqual "receipt" (w.ops, w.host1, w.custodian, 100.0, a.mExpiry) (r.registry, r.owner, r.custodian, r.gpuHours, r.expiry)
+  assertEqual "ids" (a.mReceiptId, passportP1, "B200", w.compliance) (r.receiptId, r.passportId, r.sku, r.compliance)
+  Some v <- queryInterfaceContractId @Holding w.host1 (toInterfaceContractId @Holding rcid)
+  assertEqual "holding owner and amount" (w.host1, 100.0) (v.owner, v.amount)
+  assertEqual "instrument" (InstrumentId with admin = w.ops; id = "GWR-B200") v.instrumentId
+  (_, cap) <- capacityOf w passportP1
+  assertEqual "capacity" (100, 1) (cap.encumberedHours, cap.receiptsIssued)
+  reqs <- query @ReceiptMintRequest w.host1
+  assertEqual "request consumed" 0 (length reqs)
+
+-- | The mint time must be a whole second within [ledger time - 60 s, ledger time]
+-- (labs/LedgerTimeSkew), like a batch time; a re-registration of a passport is refused.
+t_rcp_x2_mintTimeAndRegistration : Script ()
+t_rcp_x2_mintTimeAndRegistration = script do
+  w <- setupLabs ""
+  a <- mintArgs w passportP1 w.host1 10 (30 * 86400)
+  _ <- expectLabsError "LedgerTimeSkew" (tryMint w a with mMintTime = plusSeconds a.mMintTime 1)
+  _ <- expectLabsError "LedgerTimeSkew" (tryMint w a with mMintTime = plusSeconds a.mMintTime (-60))
+  _ <- expectLabsError "LedgerTimeSkew" (tryMint w a with mMintTime = addRelTime a.mMintTime (convertMicrosecondsToRelTime 500000))
+  _ <- expectOk "mintTime = now - 59 s" (tryMint w a with mMintTime = plusSeconds a.mMintTime (-59))
+  (idxCid, idx) <- passportIndex w
+  assertTrue "P-1 registered" (Set.member passportP1 idx.registered)
+  v <- expectOk "propose" (tryPropose w w.mLabs (RegisterPassport with indexCid = idxCid; passportId = passportP1) (addRelTime a.mMintTime (days 1)))
+  v2 <- expectOk "approve" (tryApprove w.mTrustee v)
+  _ <- expectLabsError "AlreadyRegistered" (tryExecute w w.mLabs v2)
+  pure ()
+
+-- | Pledge keeps the provenance (T-RCP-01 lien half): receipt id, passport, expiry,
+-- bailment; 100 h = 100e18 hour atoms.
+t_rcp_x3_pledgeKeepsProvenance : Script ()
+t_rcp_x3_pledgeKeepsProvenance = script do
+  w <- setupLabs ""
+  r <- mintReceipt w w.host1 100 (30 * 86400)
+  Some rc <- queryContractId w.host1 r
+  (lien, lot) <- pledge w w.host1 r
+  Some pl <- queryContractId w.host1 lien
+  assertEqual "provenance" (rc.receiptId, rc.passportId, rc.expiry, rc.bailmentHash) (pl.receiptId, pl.passportId, pl.expiry, pl.bailmentHash)
+  assertEqual "position" (harnessPool, "p1", w.host1) (pl.poolId, pl.positionId, pl.owner)
+  assertEqual "lot = receipt" (lotOf rc) lot
+  assertAtoms "collateral atoms" 100000000000000000000.0 (hoursToAtoms pl.gpuHours) 0.0
+  gone <- queryContractId w.host1 r
+  assertEqual "receipt archived" None gone
+
+-- | Partial seizure splits the lien with a clean title chain: release 30 of 100 h ->
+-- lot `R/1` (30 h) for the liquidator, lien `R/2` (70 h) remains; a full release keeps
+-- the id. Bounds: 0 -> ZeroAmount; more than the lien -> InsufficientCollateralBalance.
+t_rcp_x4_partialSeizureSplitsLien : Script ()
+t_rcp_x4_partialSeizureSplitsLien = script do
+  w <- setupLabs ""
+  r <- mintReceipt w w.host1 100 (30 * 86400)
+  (lien, lot0) <- pledge w w.host1 r
+  _ <- expectLabsError "ZeroAmount" (trySubmit w.ops (exerciseCmd lien Pledged_Release with hours = 0.0))
+  expectLabsErrorMeta "InsufficientCollateralBalance" [("requested", "100.000000000000000001")]
+    (trySubmit w.ops (exerciseCmd lien Pledged_Release with hours = 100.000000000000000001))
+  (lot, rest) <- submit w.ops do exerciseCmd lien Pledged_Release with hours = 30.0
+  assertEqual "released lot" (splitId lot0.receiptId 1, 30.0) (lot.receiptId, lot.hours)
+  restCid <- case rest of
+    Some c -> pure c
+    None -> abort "expected a remaining lien"
+  Some rl <- queryContractId w.host1 restCid
+  assertEqual "remaining lien" (splitId lot0.receiptId 2, 70.0, harnessPool) (rl.receiptId, rl.gpuHours, rl.poolId)
+  -- seizure: the liquidator's receipt is created with ops + liquidator authority (in the
+  -- pool: StandingBid_Fill / PoolIntent_Fill)
+  seized <- submit (actAs [w.ops, w.liquidator1]) do createCmd (receiptFromLot w.ops w.liquidator1 lot)
+  Some sr <- queryContractId w.liquidator1 seized
+  assertEqual "seized receipt" (w.liquidator1, splitId lot0.receiptId 1, 30.0, lot0.expiry) (sr.owner, sr.receiptId, sr.gpuHours, sr.expiry)
+  -- full release of the rest keeps its id and leaves no lien
+  (lot2, none) <- submit w.ops do exerciseCmd restCid Pledged_Release with hours = 70.0
+  assertEqual "full release" (splitId lot0.receiptId 2, 70.0, True) (lot2.receiptId, lot2.hours, none == None)
+  liens <- query @PledgedReceipt w.host1
+  assertEqual "no lien left" 0 (length liens)
+
+-- | `Receipt_Split`: 100 -> 30 (`R/1`) + 70 (`R/2`); 0 -> ZeroAmount; all of it ->
+-- InsufficientCollateralBalance.
+t_rcp_x5_receiptSplit : Script ()
+t_rcp_x5_receiptSplit = script do
+  w <- setupLabs ""
+  r <- mintReceipt w w.host1 100 (30 * 86400)
+  Some rc <- queryContractId w.host1 r
+  _ <- expectLabsError "ZeroAmount" (trySubmit w.host1 (exerciseCmd r Receipt_Split with hours = 0.0))
+  _ <- expectLabsError "InsufficientCollateralBalance" (trySubmit w.host1 (exerciseCmd r Receipt_Split with hours = 100.0))
+  (a, b) <- submit w.host1 do exerciseCmd r Receipt_Split with hours = 30.0
+  Some ra <- queryContractId w.host1 a
+  Some rb <- queryContractId w.host1 b
+  assertEqual "split" ((splitId rc.receiptId 1, 30.0), (splitId rc.receiptId 2, 70.0))
+    ((ra.receiptId, ra.gpuHours), (rb.receiptId, rb.gpuHours))
+  -- the parts are transferable receipts like any other
+  _ <- transferReceipt w a w.host1 w.borrower1
+  pure ()
+
+-- | `checkPostable` (b.9.6 OpPostCollateral per-receipt checks, used by the pool):
+-- T-RCP-10 ReceiptExpired, T-RCP-15 BucketMismatch / WrongSku, and CashInputMismatch.
+t_rcp_x6_postingChecks : Script ()
+t_rcp_x6_postingChecks = script do
+  w <- setupLabs ""
+  r <- mintReceipt w w.host1 100 (30 * 86400)
+  Some rc <- queryContractId w.host1 r
+  let maturity = addRelTime start (days 400)
+      ok = checkPostable harnessPool maturity w.host1
+      errId res = case res of
+        Left rej -> rej.errorId
+        Right () -> "ok"
+  assertEqual "postable now" "ok" (errId (ok start rc))
+  assertEqual "not the owner" "labs/CashInputMismatch" (errId (checkPostable harnessPool maturity w.borrower1 start rc))
+  assertEqual "H100 into B200" "labs/WrongSku" (errId (ok start rc with sku = "H100"))
+  -- a 30-day receipt posted after 31 days (T-RCP-10)
+  assertEqual "expired" "labs/ReceiptExpired" (errId (ok (addRelTime start (days 31)) rc))
+  assertEqual "expiry == now is expired" "labs/ReceiptExpired" (errId (ok rc.expiry rc))
+  -- expiry beyond the pool's maturity bucket (T-RCP-15)
+  assertEqual "beyond maturity" "labs/BucketMismatch" (errId (ok start rc with expiry = addRelTime maturity (secondsRel 1)))
+  assertEqual "expiry == maturity is fine" "ok" (errId (ok start rc with expiry = maturity))
+
+-- | A passport signed by a registry other than the pinned Petahour registry is not
+-- trusted, even if it claims a registered passport id with a huge GPU count.
+t_rcp_x7_forgedPassportRejected : Script ()
+t_rcp_x7_forgedPassportRejected = script do
+  w <- rcpWorld ""
+  fakeRegistry <- allocateParty "fake-registry"
+  fake <- submit fakeRegistry do
+    createCmd ComputePassport with
+      registry = fakeRegistry; readers = labsReaders w; passportId = "P-RCP"; host = w.host1
+      sku = "B200"; gpuCount = 1000; suspended = False; teeKeyHex = "00"
+  a <- mintArgs w "P-RCP" w.host1 500 eightyHours
+  bcid <- bailment w "P-RCP" w.host1 500 a.mExpiry
+  rcid <- submit w.host1 do
+    createCmd ReceiptMintRequest with
+      host = w.host1; ops = w.ops; requestId = "req-forged"; passportId = "P-RCP"; sku = "B200"
+      gpuHours = 500; expiry = a.mExpiry; bailmentCid = bcid
+  (dcid, _) <- issuerDelegationOf w Parity
+  (capCid, _) <- capacityOf w "P-RCP"
+  (attCid, _) <- latestAttestation w "P-RCP"
+  cred <- credentialCidOf w w.host1
+  (fcid, _) <- currentFreeze w
+  expectLabsErrorMeta "NotAttested" [("trusted", "False")] $
+    trySubmit (actAs w.issuer <> readAs w.ops) do
+      exerciseCmd dcid Issuer_ApproveMint with
+        requestCid = rcid; capacityCid = capCid; passportCid = fake; attestationCid = attCid
+        credentialCid = cred; freezeCid = fcid; mintTime = a.mMintTime; receiptId = "P-RCP#forged"
+
+-- ---------------------------------------------------------------------------------------
+-- Through the pool: real intents and batches (integration stage)
+-- ---------------------------------------------------------------------------------------
+-- A borrower posts a receipt with an `OpPostCollateral` intent; the batcher's
+-- `Batch_Apply` runs the b.9.6 posting checks and, on success, turns the receipt into a
+-- `PledgedReceipt` lien of the position. A failed check is a SOFT rejection in a Lenient
+-- batch: the batch commits, the intent is archived and the receipt stays with its owner.
+
+-- | Post `receiptCid` as borrower1's position `positionId` in a one-intent Lenient batch.
+postAlone : World -> Text -> ContractId WarehouseReceipt -> Script BatchResult
+postAlone w positionId receiptCid = do
+  cid <- submitIntent w w.borrower1 ("post-" <> positionId) (OpPostCollateral positionId [receiptCid])
+  batch w Lenient [cid]
+
+-- | The only outcome must be a rejection with `labs/<errorId>`.
+rejectedAlone : Text -> BatchResult -> Script ()
+rejectedAlone errorId r = case r.outcomes of
+  [Rejected {rejection}] -> assertEqual "rejection id" (labsId errorId) (labsId rejection.errorId)
+  [Filled {ref}] -> abort ("item " <> ref <> " was filled, expected " <> errorId)
+  os -> abort ("expected one outcome, got " <> show (length os))
+
+-- | A 100 h receipt minted by host1 (expiry now + `expirySeconds`) and transferred to
+-- borrower1; returns the borrower's receipt and the receipt as minted.
+receiptForBorrower : World -> Int -> Script (ContractId WarehouseReceipt, WarehouseReceipt)
+receiptForBorrower w expirySeconds = do
+  r <- mintReceipt w w.host1 100 expirySeconds
+  Some minted <- queryContractId w.host1 r
+  rc <- transferReceipt w r w.host1 w.borrower1
+  pure (rc, minted)
+
+-- | T-RCP-01 mintAndWrap -> mintAndPledge: a 100 h receipt posted through an intent and a
+-- batch. The position's collateral is 100 h = 100e18 hour atoms; its one lien
+-- (`PledgedReceipt`) keeps the receipt id, passport and expiry; the posted receipt is
+-- archived (it now exists only as the pool's lien).
+t_rcp_01_mintAndPledge : Script ()
+t_rcp_01_mintAndPledge = script do
+  w <- setupWorld Parity defaultParams
+  (rc, minted) <- receiptForBorrower w (30 * 86400)
+  _ <- single w w.borrower1 (OpPostCollateral "p1" [rc])
+  Some (_, pos) <- positionOf w defaultPoolId w.borrower1 "p1"
+  assertAtoms "collateral = 100e18 hour atoms" 100000000000000000000.0 (hoursToAtoms pos.collateralHours) 0.0
+  case pos.pledgedCids of
+    [lien] -> do
+      Some pl <- queryContractId w.borrower1 lien
+      assertEqual "lien keeps receiptId, passportId, expiry"
+        (minted.receiptId, minted.passportId, minted.expiry) (pl.receiptId, pl.passportId, pl.expiry)
+      assertEqual "lien of this position" (defaultPoolId, "p1", w.borrower1) (pl.poolId, pl.positionId, pl.owner)
+    ls -> abort ("expected one lien, got " <> show (length ls))
+  gone <- queryContractId w.borrower1 rc
+  assertTrue "posted receipt archived" (isNone gone)
+
+-- | T-RCP-02 unwrapReturnsReceipt: with zero debt, withdrawing all 100 h releases the lien
+-- and gives borrower1 back a WarehouseReceipt with the same receiptId and expiry (a full
+-- release keeps the id); no collateral and no lien remain.
+t_rcp_02_unwrapReturnsReceipt : Script ()
+t_rcp_02_unwrapReturnsReceipt = script do
+  w <- setupWorld Parity defaultParams
+  (rc, minted) <- receiptForBorrower w (30 * 86400)
+  _ <- single w w.borrower1 (OpPostCollateral "p1" [rc])
+  _ <- single w w.borrower1 (OpWithdrawCollateral "p1" 100.0)
+  back <- queryFilter @WarehouseReceipt w.borrower1 (\x -> x.owner == w.borrower1)
+  case back of
+    [(_, b)] -> do
+      assertEqual "the same receipt (id, expiry, passport)"
+        (minted.receiptId, minted.expiry, minted.passportId) (b.receiptId, b.expiry, b.passportId)
+      assertEqual "all 100 h of it, owned by borrower1" (minted.sku, 100.0, w.borrower1) (b.sku, b.gpuHours, b.owner)
+    xs -> abort ("expected one receipt back, got " <> show (length xs))
+  pos <- positionOf w defaultPoolId w.borrower1 "p1"
+  case pos of
+    None -> pure ()
+    Some (_, p) -> assertEqual "no collateral, no lien" (0.0, []) (p.collateralHours, p.pledgedCids)
+  liens <- query @PledgedReceipt w.borrower1
+  assertEqual "no lien left" 0 (length liens)
+
+-- | T-RCP-06 coreMemberIsNotAutomaticallyLabsMember: a party that holds only a Petahour
+-- core membership (`Test.Setup.CoreMember`, signed by the Petahour registry) submits a
+-- senior deposit with `credentialCid = None` -> NotEligible (reason noCredential). The
+-- check fires in `IntentFactory_Submit`, before any cash is looked at.
+t_rcp_06_coreMemberIsNotAutomaticallyLabsMember : Script ()
+t_rcp_06_coreMemberIsNotAutomaticallyLabsMember = script do
+  w <- setupWorld Parity defaultParams
+  coreOnly <- allocateParty "rcp06CoreOnly"
+  _ <- submit w.petahourRegistry do
+    createCmd CoreMember with petahourRegistry = w.petahourRegistry; member = coreOnly
+  memberships <- query @CoreMember coreOnly
+  assertEqual "a core member" 1 (length memberships)
+  cred <- credentialOf w coreOnly
+  assertTrue "but no Labs credential" (isNone cred)
+  spec <- intentSpec w defaultPoolId coreOnly "rcp06" (OpSeniorDeposit 100.0)
+  expectLabsErrorMeta "NotEligible" [("who", partyToText coreOnly), ("reason", "noCredential")]
+    (tryIntent w spec with withCredential = False; allocAmount = None)
+
+-- | T-RCP-10 cannotWrapExpiredReceipt: a 30-day receipt posted after 31 days is
+-- soft-rejected in the batch (ReceiptExpired); the receipt stays with borrower1 and no
+-- position is opened.
+t_rcp_10_cannotPostExpiredReceipt : Script ()
+t_rcp_10_cannotPostExpiredReceipt = script do
+  w <- setupWorld Parity defaultParams
+  (rc, _) <- receiptForBorrower w (30 * 86400)
+  advance (31 * 86400)
+  r <- postAlone w "p1" rc
+  rejectedAlone "ReceiptExpired" r
+  still <- queryContractId w.borrower1 rc
+  assertTrue "the receipt stays with borrower1" (isSome still)
+  pos <- positionOf w defaultPoolId w.borrower1 "p1"
+  assertTrue "no position" (isNone pos)
+
+-- | T-RCP-15 postingChecks, through a batch: a receipt whose expiry is after the pool's
+-- maturity (start + 400 d) -> BucketMismatch; an H100 receipt (minted on an H100
+-- passport) into the B200 pool -> WrongSku. Both receipts stay with borrower1.
+t_rcp_15_postingChecks : Script ()
+t_rcp_15_postingChecks = script do
+  w <- setupWorld Parity defaultParams
+  -- expiry start + 401 d, one day beyond the maturity bucket
+  (late, _) <- receiptForBorrower w (401 * 86400)
+  rejectedAlone "BucketMismatch" =<< postAlone w "p1" late
+  -- an H100 receipt
+  _ <- newPassport w "P-H100" w.host1 "H100" 8
+  a <- mintArgs w "P-H100" w.host1 100 (30 * 86400)
+  h100 <- expectOk "H100 mint" (tryMint w a with mSku = "H100")
+  Some hr <- queryContractId w.host1 h100
+  assertEqual "an H100 receipt" "H100" hr.sku
+  h100' <- transferReceipt w h100 w.host1 w.borrower1
+  rejectedAlone "WrongSku" =<< postAlone w "p2" h100'
+  kept <- mapA (queryContractId w.borrower1) [late, h100']
+  assertTrue "both receipts stay with borrower1" (all isSome kept)
+  liens <- query @PledgedReceipt w.borrower1
+  assertEqual "no lien" 0 (length liens)
+
+-- | Extra (integration stage; completes the choice coverage of `ReceiptMintRequest`): a
+-- host withdraws its own mint request before the issuer acts on it (`MintRequest_Cancel`,
+-- controller host). Nothing is minted and the passport's capacity record is unchanged.
+t_rcp_x8_hostCancelsMintRequest : Script ()
+t_rcp_x8_hostCancelsMintRequest = script do
+  w <- setupLabs ""
+  now <- getTime
+  let expiry = addRelTime now (days 30)
+  (_, cap0) <- capacityOf w passportP1
+  receipts0 <- query @WarehouseReceipt w.host1
+  bcid <- bailment w passportP1 w.host1 100 expiry
+  req <- submit w.host1 do
+    createCmd ReceiptMintRequest with
+      host = w.host1; ops = w.ops; requestId = "req-cancel"; passportId = passportP1
+      sku = "B200"; gpuHours = 100; expiry; bailmentCid = bcid
+  submit w.host1 do exerciseCmd req MintRequest_Cancel
+  gone <- queryContractId w.host1 req
+  assertTrue "request archived" (isNone gone)
+  (_, cap1) <- capacityOf w passportP1
+  assertEqual "capacity unchanged" cap0 cap1
+  receipts <- query @WarehouseReceipt w.host1
+  assertEqual "nothing minted" (length receipts0) (length receipts)

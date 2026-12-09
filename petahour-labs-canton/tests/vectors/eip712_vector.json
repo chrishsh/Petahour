@@ -1,0 +1,49 @@
+{
+ "digest": "00174a18dc938bda6ca31085147e44ae2e112e3bf704c821cee53a08caa83fbc",
+ "domain": {
+  "chainId": 31337,
+  "name": "Petahour TCPI Oracle",
+  "verifyingContract": "0x5fbdb2315678afecb367f032d93f642f64180aa3",
+  "version": "1"
+ },
+ "domainSeparator": "6d8968ca9a29df2883a0724e4f72451688b188c8e2e645f6896f99cd8eb59052",
+ "expect": "ok",
+ "keyset": {
+  "keys": [
+   "3056301006072a8648ce3d020106052b8104000a0342000425025f73a613174ea36e637bf08a5303393a056b2bae7f6e9bab499e5825edc3d0b2cbcc8748d263ed5d2b4ee364bb6a503350673339fd7b3a1543f5c1a76e4a",
+   "3056301006072a8648ce3d020106052b8104000a03420004763e300f4af824aaf37cfa27b1b3e34d293b6d5d5b74d0907328cb427d520e1e86bf0c35f32f08fbd479dd30cf02d3667e5d18ad70b1504e6d321c3adb870b6d",
+   "3056301006072a8648ce3d020106052b8104000a034200044efaebd1124623e21e5e4a30c1b3f06399bb236069e2e7bbf92930737464731efdbd3420a59dd0340a3eedfde74e8c74d93fc69e61469475bccc6215221350ee"
+  ],
+  "keysetId": "tcpi-fed-v1",
+  "threshold": 2
+ },
+ "message": {
+  "answer": "368000000",
+  "day": 1,
+  "emergency": false,
+  "indexId": "35322f82d5edca163721cca9dbda3f45546ee314179da852ca092d17408e7d06",
+  "inputsHash": "9263f94b88e4bd0224e7f9d0ff8fab7092c91a305e355e546c70e3dfd13db31e",
+  "methodologyHash": "ae129e381d17c91ea94102897eaa05619bd3df1a2c9b139044620bbc6390fb3d",
+  "volumeGpuHours": 936
+ },
+ "msgHex": "19016d8968ca9a29df2883a0724e4f72451688b188c8e2e645f6896f99cd8eb5905282068a98eeccbedb054027308b2de7c20f8ebfca472f72fbac6e826efe333a15",
+ "note": "demo only: keys derived from the public seeds of BUILD_SPEC c.3; chainId and verifyingContract are illustrative",
+ "primaryType": "TCPIPublish",
+ "sigs": [
+  [
+   0,
+   "304402202fd36118e9efd71dc6600f4f3d932acd66cabcd43e5987df008e3bd418678422022058b7ff8160dfae48e85d94b936319fd70c03fdcfee87f5b5c32f452b361074da"
+  ],
+  [
+   1,
+   "3045022100ed4d82f3219cd9dd7e5ccf7aae3acb116b5878a384f7a3a718b790e578a87fe80220299a3292b0f2ff8cbafa38694f77bfccdf55d9a007deeb775f7b05bf795012e0"
+  ],
+  [
+   2,
+   "3045022100cad4eaaeabd06061fff586e649801d81ff01eab3e2ae6221d5ad7672da86284602207b147a74cdce0ed0d39bffb4d95c271a19fbe26221be93da7babd42c0b8a9f8b"
+  ]
+ ],
+ "structHash": "82068a98eeccbedb054027308b2de7c20f8ebfca472f72fbac6e826efe333a15",
+ "typeHash": "fe33fe441ec8befba2d90059c1bf0020b2394939b6e9e4d8994f6e0196c70ae6",
+ "typeString": "TCPIPublish(bytes32 indexId,uint64 day,int256 answer,uint128 volumeGpuHours,bytes32 methodologyHash,bytes32 inputsHash,bool emergency)"
+}

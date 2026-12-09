@@ -1,0 +1,238 @@
+-- | The Petahour TCPI price feed, as seen by Labs (BUILD_SPEC b.2). Port of
+-- `TCPIOracle.sol` + `TCPIFeed.sol` from the EVM PoC.
+--
+-- Canton concepts used here:
+--   * The feed is a contract signed by the Petahour oracle party only; Labs parties are
+--     *observers* (readers): they can see and fetch it, but never sign or change it.
+--   * Contracts are immutable. "Updating" the feed means archiving it and creating a
+--     successor in the same transaction (a consuming choice); the successor carries the
+--     latest round, the way a Chainlink aggregator exposes `latestRoundData`.
+--   * Every round is checked twice: in the publish choice (with precise error ids) and in
+--     the `ensure` clause of `TcpiRound`, so a round with a bad quorum can never exist on
+--     the ledger even if someone bypasses the feed (defence in depth, T-ORA-13).
+--   * Time: the choice never reads the clock with `getTime`. It bounds the *signed* `asOf`
+--     against ledger time with `isLedgerTimeGE`, which records a constraint for the
+--     submitting participant instead of pinning the transaction to one instant.
+module Petahour.Oracle
+  ( TcpiLatest(..)
+  , TcpiFields(..)
+  , TcpiRound(..)
+  , TcpiFeed(..)
+  , TcpiFeed_Publish(..)
+  , tcpiMessageOf
+  , tcpiMessage
+  , tcpiFieldsOfRound
+  , deviationBps
+  ) where
+
+import DA.Crypto.Text (toHex)
+import DA.Fail (invalidArgument, failedPrecondition)
+import DA.Numeric (shift)
+import DA.Time (addRelTime, hours, isLedgerTimeGE)
+import Petahour.Crypto
+import Petahour.Errors
+
+-- | Pointer to the latest round, stored on the feed (Chainlink `latestRoundData` shape).
+data TcpiLatest = TcpiLatest with
+    roundCid : ContractId TcpiRound
+    roundId : Int
+    day : Int
+    asOf : Time
+    answer : Numeric 8
+  deriving (Eq, Show)
+
+-- | The signed fields of one print.
+data TcpiFields = TcpiFields with
+    universeId : Text
+    indexId : Text
+    day : Int
+    asOf : Time
+    answer : Numeric 8          -- ^ USD per GPU-hour, 8 decimals (Solidity `decimals = 8`)
+    volumeGpuHours : Int        -- ^ settled volume behind the print
+    methodologyHash : Text      -- ^ keccak256 of the methodology version, e.g. "TCPI-v0.2-PoC"
+    inputsHash : Text           -- ^ commitment to the settled trades (audit trail)
+    emergency : Bool            -- ^ quorum-flagged emergency: bypasses the deviation limit
+  deriving (Eq, Show)
+
+-- | Canonical, domain-separated TCPI message (BUILD_SPEC b.2). The answer is spelled with
+-- exactly 8 decimals (`showFixed8`), because plain `show` drops trailing zeros. Example
+-- (c.3 golden, sha256 06de0215...bd76f0):
+-- "PETAHOUR-TCPI-V1|petahour-poc|TCPI-B200|day=1|asOf=1799020800000000|answer=3.68000000|vol=936|meth=...|inputs=...|emergency=0|keyset=..."
+tcpiMessageOf : TcpiFields -> Keyset -> Text
+tcpiMessageOf f ks =
+  "PETAHOUR-TCPI-V1|" <> f.universeId <> "|" <> f.indexId
+    <> "|day=" <> show f.day
+    <> "|asOf=" <> show (microsSinceEpoch f.asOf)
+    <> "|answer=" <> showFixed8 f.answer
+    <> "|vol=" <> show f.volumeGpuHours
+    <> "|meth=" <> f.methodologyHash
+    <> "|inputs=" <> f.inputsHash
+    <> "|emergency=" <> (if f.emergency then "1" else "0")
+    <> "|keyset=" <> keysetHash ks
+
+-- | The signed fields of a stored round.
+tcpiFieldsOfRound : TcpiRound -> TcpiFields
+tcpiFieldsOfRound r = TcpiFields with
+  universeId = r.universeId
+  indexId = r.indexId
+  day = r.day
+  asOf = r.asOf
+  answer = r.answer
+  volumeGpuHours = r.volumeGpuHours
+  methodologyHash = r.methodologyHash
+  inputsHash = r.inputsHash
+  emergency = r.emergency
+
+-- | The message a stored round must carry a quorum for.
+tcpiMessage : TcpiRound -> Text
+tcpiMessage r = tcpiMessageOf (tcpiFieldsOfRound r) r.keyset
+
+-- | One published print. Immutable; referenced from the feed's `latest`.
+template TcpiRound
+  with
+    publisher : Party
+    readers : [Party]
+    keyset : Keyset
+    universeId : Text
+    indexId : Text
+    roundId : Int
+    day : Int
+    asOf : Time
+    answer : Numeric 8
+    volumeGpuHours : Int
+    methodologyHash : Text
+    inputsHash : Text
+    emergency : Bool
+    sigs : [(Int, Text)]
+  where
+    signatory publisher
+    observer readers
+    -- Defence in depth: a round without a valid 2-of-3 quorum cannot be created at all.
+    ensure answer > 0.0 && day > 0 && roundId > 0
+        && quorumOk (toHex (tcpiMessage this)) sigs keyset
+
+-- | The feed of one index (for example TCPI-B200). Holds the keyset and the latest round.
+template TcpiFeed
+  with
+    publisher : Party
+    readers : [Party]
+    indexId : Text
+    universeId : Text
+    keyset : Keyset
+    maxDeviationBps : Int               -- ^ 2500 (25 %) in the PoC
+    latest : Optional TcpiLatest        -- ^ None before the first round
+  where
+    signatory publisher
+    observer readers
+    ensure maxDeviationBps >= 0 && validKeyset keyset
+
+    -- | Publish the next daily print. The checks run in this order (error ids):
+    --   1 answer <= 0                                   -> labs/NonPositive
+    --   2 day <= latest.day                             -> labs/DayNotIncreasing (meta last, got)
+    --   3 asOf <= latest.asOf                           -> labs/AsOfNotIncreasing
+    --   4 asOf later than ledger time                   -> labs/FutureAsOf
+    --   5 ledger time >= asOf + 1 h                     -> labs/StaleSubmission
+    --   6 non-emergency and move > maxDeviationBps      -> labs/DeviationTooLarge (meta bps)
+    --   7 no valid quorum over the canonical message    -> labs/QuorumNotMet
+    choice TcpiFeed_Publish : (ContractId TcpiFeed, ContractId TcpiRound)
+      with
+        day : Int
+        asOf : Time
+        answer : Numeric 8
+        volumeGpuHours : Int
+        methodologyHash : Text
+        inputsHash : Text
+        emergency : Bool
+        sigs : [(Int, Text)]
+      controller publisher
+      do
+        -- 1. Solidity: `if (answer <= 0) revert NonPositive();`
+        requireLabs (answer > 0.0) "NonPositive" invalidArgument [("answer", showFixed8 answer)]
+        -- 2 and 3. Monotonic day and signed asOf (replay protection, SC-05).
+        case latest of
+          None -> pure ()
+          Some l -> do
+            requireLabs (day > l.day) "DayNotIncreasing" failedPrecondition
+              [("last", show l.day), ("got", show day)]
+            requireLabs (asOf > l.asOf) "AsOfNotIncreasing" failedPrecondition
+              [("last", show (microsSinceEpoch l.asOf)), ("got", show (microsSinceEpoch asOf))]
+        -- 4. The signed asOf may not lie in the future of ledger time.
+        notFuture <- isLedgerTimeGE asOf
+        requireLabs notFuture "FutureAsOf" failedPrecondition [("asOf", show (microsSinceEpoch asOf))]
+        -- 5. ... and must be less than one hour old.
+        stale <- isLedgerTimeGE (addRelTime asOf (hours 1))
+        requireLabs (not stale) "StaleSubmission" failedPrecondition [("asOf", show (microsSinceEpoch asOf))]
+        -- 6. Deviation guard: bps = floor(|new - prev| * 10000 / prev), on 1e-8 atoms.
+        case latest of
+          Some l | not emergency -> do
+            let bps = deviationBps l.answer answer
+            requireLabs (bps <= maxDeviationBps) "DeviationTooLarge" failedPrecondition [("bps", show bps)]
+          _ -> pure ()
+        -- 7. Federation quorum over the canonical message.
+        let fields = TcpiFields with
+              universeId = universeId
+              indexId = indexId
+              day = day
+              asOf = asOf
+              answer = answer
+              volumeGpuHours = volumeGpuHours
+              methodologyHash = methodologyHash
+              inputsHash = inputsHash
+              emergency = emergency
+            msgHex = toHex (tcpiMessageOf fields keyset)
+        requireLabs (quorumOk msgHex sigs keyset) "QuorumNotMet" invalidArgument
+          [("signatures", show (length sigs)), ("threshold", show keyset.threshold)]
+        -- Effects: the round (roundId = previous + 1) and the successor feed.
+        let nextRoundId = case latest of
+              None -> 1
+              Some l -> l.roundId + 1
+        roundCid <- create TcpiRound with
+          publisher = publisher
+          readers = readers
+          keyset = keyset
+          universeId = universeId
+          indexId = indexId
+          roundId = nextRoundId
+          day = day
+          asOf = asOf
+          answer = answer
+          volumeGpuHours = volumeGpuHours
+          methodologyHash = methodologyHash
+          inputsHash = inputsHash
+          emergency = emergency
+          sigs = sigs
+        feedCid <- create this with
+          latest = Some TcpiLatest with
+            roundCid = roundCid
+            roundId = nextRoundId
+            day = day
+            asOf = asOf
+            answer = answer
+        pure (feedCid, roundCid)
+
+-- | Price move in basis points, floor(|new - prev| * 10000 / prev), computed exactly on
+-- Numeric 0 atoms of 1e-8 USD (Solidity: `diff * BPS / uint256(prev)`). The product is
+-- split as q*10000 + floor(r*10000/prev) so it cannot overflow for any realistic price;
+-- absurd moves (quotient >= 10^14) saturate at 10^18 bps, which still fails the guard.
+-- Example: 3.68 -> 1.472 gives 6000.
+deviationBps : Numeric 8 -> Numeric 8 -> Int
+deviationBps prev new =
+  let p : Numeric 0 = shift prev
+      a : Numeric 0 = shift new
+      d = if a > p then a - p else p - a
+  -- Daml `let` is strict, so the division only happens inside the branch where p > 0.
+  in if p <= 0.0 then 1000000000000000000
+     else
+       let q = floorDivPos d p
+           r = d - q * p
+       in if q >= 100000000000000.0 then 1000000000000000000
+          else truncate (q * 10000.0 + floorDivPos (r * 10000.0) p)
+
+-- | floor(a / c) for a >= 0, c > 0 on Numeric 0, overflow-safe (same method as
+-- `Labs.Math.floorDiv`: the built-in division rounds half-even, so step back by one when
+-- it rounded up; `(q - 1) * c` never overflows).
+floorDivPos : Numeric 0 -> Numeric 0 -> Numeric 0
+floorDivPos a c =
+  let q = a / c
+  in if q == 0.0 then 0.0
+     else if a - (q - 1.0) * c >= c then q else q - 1.0

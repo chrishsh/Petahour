@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="app.diagrams.net" agent="petahour-labs-canton docs (generated)" version="24.7.17" type="device">
+  <diagram id="deployment_poc-p1" name="PoC deployment (Tier A and Tier B)">
+    <mxGraphModel dx="1600" dy="1000" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1800" pageHeight="1180" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="t1" value="&lt;b&gt;Petahour Labs on Canton - PoC deployment (Phase 0, 2026-12-07 to 2027-01-15).&lt;/b&gt; Everything runs on one reference Mac and talks only to 127.0.0.1. Tier A needs Python only; Tier B adds a live local Canton." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="20" y="8" width="1760" height="34" as="geometry" />
+        </mxCell>
+        <mxCell id="g2" value="Reference Mac: Apple Silicon with Rosetta 2 (damlc is x86_64), JDK 21 (25 works with warnings), dpm 3.7.5 in ~/.dpm/bin, Python 3.13 (anaconda). Daml builds run in LOCAL_BUILD outside Google Drive." style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#fafafa;strokeColor=#333333;" vertex="1" parent="1">
+          <mxGeometry x="20" y="50" width="1760" height="1060" as="geometry" />
+        </mxCell>
+        <mxCell id="g3" value="Tier A - Python only, no Canton process (make test-py; notebook default)" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#d5e8d4;strokeColor=#82b366;" vertex="1" parent="1">
+          <mxGeometry x="40" y="100" width="820" height="600" as="geometry" />
+        </mxCell>
+        <mxCell id="v4" value="&lt;b&gt;notebooks/petahour_labs_canton_poc.ipynb&lt;/b&gt; (cells N00 to N52), run by scripts/run_notebook.sh" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="60" y="140" width="780" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="v5" value="&lt;b&gt;orchestrator/world.py&lt;/b&gt;: World.offline() (Tier A) / World.live() (Tier B)&lt;br&gt;batcher.py, monitor.py, scenarios.py" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="60" y="210" width="380" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="v6" value="&lt;b&gt;reports/&lt;/b&gt;: tables, charts, EVM gas comparison" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="460" y="210" width="380" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="v7" value="&lt;b&gt;sim/canton.py CantonSim&lt;/b&gt; (implements LedgerApi)&lt;br&gt;topology: P-L, P-T, P-A, threshold 2&lt;br&gt;bft: N = 13 / 7 / 4 sequencer models&lt;br&gt;confirm, privacy (per-party views), clock&lt;br&gt;reassign (unassign, in flight, assign)&lt;br&gt;traffic: bytes metered at US$60/MB" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;align=left;spacingLeft=6;" vertex="1" parent="1">
+          <mxGeometry x="60" y="300" width="380" height="170" as="geometry" />
+        </mxCell>
+        <mxCell id="v8" value="&lt;b&gt;sim/handlers/*&lt;/b&gt;: every template and choice, with the same signatories, controllers and ensure clauses" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="60" y="490" width="380" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="v9" value="&lt;b&gt;reference/pool.py&lt;/b&gt;: views, mutators, step, apply_batch&lt;br&gt;receipts.py, oracle.py, model.py, traces.py" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="460" y="300" width="380" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="v10" value="&lt;b&gt;atoms.py&lt;/b&gt;&lt;br&gt;atom kernel (twin of Labs.Math)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="460" y="400" width="180" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="v11" value="&lt;b&gt;crypto/&lt;/b&gt;&lt;br&gt;keccak, secp256k1 low-S, canonical messages" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="660" y="400" width="180" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="v12" value="&lt;b&gt;mocks/&lt;/b&gt; MockServer on 127.0.0.1 (http.server)&lt;br&gt;Silicon Data band (labelled demo API key), TCPI federation 2-of-3, NRAS, KYC provider, custodian, liquidator bot" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="460" y="490" width="380" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="v13" value="&lt;b&gt;tests/vectors/*.json&lt;/b&gt;: math (500 cases), tcpi, attestation, eip712, trace_* - the contract between the Python reference (E2) and the Daml tests (E1)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffcc;strokeColor=#999999;" vertex="1" parent="1">
+          <mxGeometry x="60" y="590" width="780" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="g14" value="Daml Script tier - IDE ledger, static time, time travel allowed" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#fff2cc;strokeColor=#d6b656;" vertex="1" parent="1">
+          <mxGeometry x="40" y="720" width="820" height="230" as="geometry" />
+        </mxCell>
+        <mxCell id="v15" value="&lt;b&gt;make build&lt;/b&gt;: rsync daml/ to LOCAL_BUILD (~/.cache/petahour-labs-canton/daml), dpm build --all, copy the DARs to build/dars/ and write manifest.json" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="60" y="760" width="380" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="v16" value="&lt;b&gt;5 DARs&lt;/b&gt;: petahour-labs-iface, petahour-core-stub, petahour-labs-mockcash, petahour-labs-core, petahour-labs-test" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="460" y="760" width="380" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="v17" value="&lt;b&gt;make test-daml&lt;/b&gt;: dpm test --junit --show-coverage, then dpm script --ide-ledger --all --static-time --json-test-summary. Runs every T-* test and the generated T-PAR trace replays." style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="60" y="860" width="780" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="g18" value="Tier B - live local Canton: dpm sandbox --multi-sync (make sandbox-up reuses a running sandbox)" style="rounded=1;whiteSpace=wrap;html=1;verticalAlign=top;align=left;spacingLeft=8;spacingTop=4;fontStyle=1;arcSize=3;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1">
+          <mxGeometry x="880" y="100" width="880" height="850" as="geometry" />
+        </mxCell>
+        <mxCell id="v19" value="&lt;b&gt;ledger/json_api.py JsonLedgerClient&lt;/b&gt; (World.live()): JSON Ledger API v2 over HTTP, no auth.&lt;br&gt;DAR upload: POST /v2/dars?vetAllPackages=true&amp;amp;synchronizerId=&amp;lt;id&amp;gt;, once per synchronizer and participant (never --dar together with --multi-sync)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="900" y="140" width="840" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="v20" value="&lt;b&gt;participant sandbox&lt;/b&gt;&lt;br&gt;JSON API :7575&lt;br&gt;Ledger gRPC :6865, Admin :6866&lt;br&gt;synchronizer-1 and synchronizer-2&lt;br&gt;&lt;i&gt;role: Petahour Labs participant&lt;/i&gt;&lt;br&gt;(labs-ops, labs-batcher, labs-issuer)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="900" y="240" width="270" height="170" as="geometry" />
+        </mxCell>
+        <mxCell id="v21" value="&lt;b&gt;participant pebblebox&lt;/b&gt;&lt;br&gt;JSON API :7864&lt;br&gt;Ledger gRPC :7865, Admin :7866&lt;br&gt;synchronizer-1 and synchronizer-2&lt;br&gt;&lt;i&gt;role: Petahour core and TCPI federation&lt;/i&gt;&lt;br&gt;(petahour-oracle, petahour-registry)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1185" y="240" width="270" height="170" as="geometry" />
+        </mxCell>
+        <mxCell id="v22" value="&lt;b&gt;participant sidebox&lt;/b&gt;&lt;br&gt;JSON API :8864&lt;br&gt;Ledger gRPC :8865, Admin :8866&lt;br&gt;&lt;b&gt;synchronizer-2 only&lt;/b&gt;&lt;br&gt;&lt;i&gt;role: USDCx registry stand-in&lt;/i&gt;&lt;br&gt;(usdcx-admin, GS-only stakeholders)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1470" y="240" width="270" height="170" as="geometry" />
+        </mxCell>
+        <mxCell id="v23" value="&lt;b&gt;synchronizer-1&lt;/b&gt;&lt;br&gt;stand-in for a Labs dedicated synchronizer (labs-shadow / labs-sync)&lt;br&gt;single-node sequencer and mediator (no BFT)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="900" y="460" width="410" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="v24" value="&lt;b&gt;synchronizer-2&lt;/b&gt;&lt;br&gt;stand-in for the Global Synchronizer: MockUsdcx and every pool DvP live here&lt;br&gt;single-node sequencer and mediator (no BFT)" style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="1330" y="460" width="410" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="v25" value="&lt;b&gt;Reassignment demo&lt;/b&gt; (N41 to N43): unassign on synchronizer-1, in flight (contract inactive), assign on synchronizer-2; measured 0.71 s locally. Rule R1 keeps a pool's value on one synchronizer." style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffcc;strokeColor=#999999;" vertex="1" parent="1">
+          <mxGeometry x="900" y="600" width="840" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="v26" value="&lt;b&gt;Sandbox limits&lt;/b&gt;: static time is not supported over JSON (time travel only in Daml Script or the simulator); paidTrafficCost is 0 (traffic control off); BFT fault tolerance is shown only in the simulator; the shared sandbox keeps old parties and contracts, so every run uses unique party hints." style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffcc;strokeColor=#999999;" vertex="1" parent="1">
+          <mxGeometry x="900" y="690" width="840" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="v27" value="&lt;b&gt;scripts/sandbox_status.sh&lt;/b&gt;: /v2/version and the connected synchronizers for 7575, 7864 and 8864; ports in build/sandbox/ports.json. sandbox-down stops only a sandbox this project started." style="rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=11;fillColor=#ffffff;strokeColor=#666666;" vertex="1" parent="1">
+          <mxGeometry x="900" y="800" width="840" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="t28" value="&lt;b&gt;Legend.&lt;/b&gt; Solid arrow: call or data flow. Thick arrow: participant connected to a synchronizer. Dashed arrow: build artefact or reassignment. Yellow boxes: shared contracts and limits to keep in mind." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="40" y="970" width="1720" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="t29" value="Tier selection: detect_tier() picks Tier B only if build/dars/ holds the DARs and :7575/livez answers; otherwise the notebook runs Tier A. Both tiers use the same World API and the same LedgerApi interface." style="text;html=1;whiteSpace=wrap;align=left;verticalAlign=middle;fontSize=11;fontStyle=2;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1015" width="1720" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="e30" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v4" target="v5">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e31" value="LedgerApi (offline)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v5" target="v7">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e32" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v5" target="v6">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e33" value="HTTP 127.0.0.1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v5" target="v12">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e34" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v7" target="v8">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e35" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v8" target="v9">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e36" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v9" target="v10">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e37" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v9" target="v11">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e38" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v12" target="v11">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e39" value="math vectors" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v10" target="v13">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e40" value="signed vectors" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v11" target="v13">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e41" value="traces" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v9" target="v13">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e42" value="gen_vectors.py, gen_trace_module.py" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v13" target="v17">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e43" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v15" target="v16">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e44" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v16" target="v17">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e45" value="LedgerApi (live)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v5" target="v19">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e46" value=":7575" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v19" target="v20">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e47" value="DAR upload" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v16" target="v20">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e48" value=":7864" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v19" target="v21">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e49" value="DAR upload" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v16" target="v21">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e50" value=":8864" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;" edge="1" parent="1" source="v19" target="v22">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e51" value="DAR upload" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v16" target="v22">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e52" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v20" target="v23">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e53" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v20" target="v24">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e54" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v21" target="v23">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e55" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v21" target="v24">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e56" value="" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;strokeWidth=3;" edge="1" parent="1" source="v22" target="v24">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e57" value="reassignment" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;fontSize=10;endArrow=block;endFill=1;dashed=1;" edge="1" parent="1" source="v23" target="v24">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

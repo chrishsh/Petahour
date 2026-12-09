@@ -1,0 +1,391 @@
+%% Petahour Labs on Canton - Daml template model as a Mermaid classDiagram (embedded in docs/03_uml.md).
+%% Same model as diagrams/class_labs.puml, in compact form. Source of truth: BUILD_SPEC section (b).
+%% Annotation: "template sig A, obs B" = signatories A, observers B. A namespace is a Daml package.
+%% Method lines are Daml choices: Name(args) Result [nc = nonconsuming, ctl = controller].
+%% Fields are the key fields (Daml contract keys are not used: allocator contracts instead, ADR section 6).
+classDiagram
+  direction LR
+  namespace petahour_labs_iface {
+    class Holding {
+      <<interface>>
+      +Party owner
+      +InstrumentId instrumentId
+      +Decimal amount
+      +Optional~Lock~ lock
+    }
+    class Allocation {
+      <<interface>>
+      +AllocationSpecification allocation
+      +List~ContractId Holding~ holdingCids
+      +Allocation_ExecuteTransfer(extraArgs) Result [ctl executor, sender, receiver]
+      +Allocation_Cancel(extraArgs) Unit [ctl executor, sender, receiver]
+      +Allocation_Withdraw(extraArgs) Unit [ctl sender, only after settleBefore]
+    }
+    class CashRegistry {
+      <<interface>>
+      +Party admin
+      +InstrumentId instrumentId
+      +CashRegistry_TransferPreapproved(sender, receiver, amount, inputs, preapprovalCid, reference) CashTransferResult [nc, ctl sender]
+    }
+    class AnyPreapproval {
+      <<interface>>
+      +Party admin
+      +Party receiver
+      +List~Party~ providers
+    }
+  }
+  namespace petahour_core_stub {
+    class TcpiFeed {
+      <<template sig publisher, obs readers>>
+      +Text indexId
+      +Keyset keyset
+      +Int maxDeviationBps
+      +Optional~TcpiLatest~ latest
+      +TcpiFeed_Publish(day, asOf, answer, volume, hashes, emergency, sigs) FeedAndRound [ctl publisher]
+    }
+    class TcpiRound {
+      <<template sig publisher, obs readers>>
+      +Int roundId
+      +Int day
+      +Time asOf
+      +Numeric8 answer
+      +Bool emergency
+      +List~Sig~ sigs
+    }
+    class ComputePassport {
+      <<template sig registry, obs readers, host>>
+      +Text passportId
+      +Text sku
+      +Int gpuCount
+      +Bool suspended
+      +Passport_SetSuspended(flag) ContractId ComputePassport [ctl registry]
+    }
+    class AttestationState {
+      <<template sig registry, obs readers>>
+      +Text passportId
+      +Optional~Time~ lastIssuedAt
+      +Attestation_Record(measurementHash, eatHash, nonce, issuedAt, validUntil, sigs) StateAndAttestation [ctl registry]
+    }
+    class PodAttestation {
+      <<template sig registry, obs readers>>
+      +Text passportId
+      +Time issuedAt
+      +Time validUntil
+      +List~Sig~ sigs
+    }
+  }
+  namespace petahour_labs_mockcash {
+    class UsdcxRules {
+      <<template sig admin, obs readers>>
+      +InstrumentId instrumentId
+      +UsdcxRules_Mint(owner, amount) ContractId UsdcxHolding [nc, ctl admin]
+      +UsdcxRules_Allocate(sender, inputs, spec) ContractId UsdcxAllocation [nc, ctl sender]
+      +UsdcxRules_RequestPreapproval(receiver, providers) ContractId UsdcxPreapproval [nc, ctl receiver]
+      +UsdcxRules_LockForBid(owner, inputs, amount, lockHolder, expiresAt) ContractId UsdcxHolding [nc, ctl owner]
+      +UsdcxRules_SpendLocked(owner, lockHolder, lockedCid, amount, receiver, preapprovalCid) HoldingPair [nc, ctl owner, lockHolder]
+    }
+    class UsdcxHolding {
+      <<template sig admin, owner>>
+      +Decimal amount
+      +Optional~Lock~ lock
+      +UsdcxHolding_Split(amounts) Holdings [ctl owner]
+      +UsdcxHolding_Merge(others) ContractId UsdcxHolding [ctl owner]
+    }
+    class UsdcxAllocation {
+      <<template sig admin, sender, obs executor, receiver>>
+      +AllocationSpecification spec
+      +ContractId UsdcxHolding lockedCid
+    }
+    class UsdcxPreapproval {
+      <<template sig admin, receiver, obs providers>>
+      +List~Party~ providers
+      +UsdcxPreapproval_Receive(amount, reference) ContractId UsdcxHolding [nc, ctl admin]
+    }
+  }
+  namespace petahour_labs_core {
+    class OpsRules {
+      <<template sig ops, obs members>>
+      +List~Party~ members
+      +Int threshold
+      +OpsRules_Propose(proposer, action, expiresAt) ContractId OpsVote [nc, ctl proposer]
+      +OpsRules_Execute(executor, voteCid) OpsResult [nc, ctl executor]
+    }
+    class OpsVote {
+      <<template sig ops, obs members>>
+      +OpsAction action
+      +List~Party~ approvals
+      +Time expiresAt
+      +OpsVote_Approve(approver) ContractId OpsVote [ctl approver]
+    }
+    class BatcherDelegation {
+      <<template sig ops, obs batcher>>
+      +Party batcher
+      +PoolId poolId
+      +Bool active
+      +Batch_Apply(ledgerCid, args) BatchResult [nc, ctl batcher]
+    }
+    class MonitorDelegation {
+      <<template sig ops, obs monitor>>
+      +Party monitor
+      +PoolId poolId
+      +List~Party~ liquidators
+      +Monitor_Flag(ledgerCid, positionCid, feedCid, flagTime) ContractId LiquidationOpportunity [nc, ctl monitor]
+    }
+    class ScreeningResult {
+      <<template sig provider, obs compliance>>
+      +Party subject
+      +Text caseRef
+      +ScreeningDecision decision
+      +Text investorClass
+      +Text country
+      +List~Text~ flags
+    }
+    class LabsMember {
+      <<template sig compliance, obs member, ops>>
+      +Party member
+      +MemberTier tier
+      +Time kycExpiry
+      +List~Text~ flags
+    }
+    class FreezeList {
+      <<template sig compliance, obs ops>>
+      +Set~Party~ frozen
+      +Int version
+    }
+    class ComplianceDelegation {
+      <<template sig compliance, obs officer>>
+      +Party officer
+      +List~Party~ members
+      +Int threshold
+      +Compliance_Issue(screeningCid, tier, kycExpiry) ContractId LabsMember [nc, ctl officer]
+      +Compliance_Renew(credentialCid, kycExpiry) ContractId LabsMember [nc, ctl officer]
+      +Compliance_Freeze(freezeCid, party) ContractId FreezeList [nc, ctl officer]
+      +Compliance_Unfreeze(freezeCid, party, approvals) ContractId FreezeList [nc, ctl officer plus 2 of 3]
+    }
+    class OracleConfig {
+      <<template sig ops>>
+      +Party feedPublisher
+      +Text expectedKeysetHash
+      +Int haircutBps
+      +RelTime maxStaleness
+    }
+    class PassportIndex {
+      <<template sig ops>>
+      +Set~Text~ registered
+      +PassportIndex_Register(passportId) IndexAndRegistry [ctl ops]
+    }
+    class CapacityRegistry {
+      <<template sig ops>>
+      +Text passportId
+      +Int encumberedHours
+      +Int receiptsIssued
+    }
+    class BailmentRecord {
+      <<template sig custodian, obs readers>>
+      +Text passportId
+      +Party host
+      +Int gpuHours
+      +Time expiry
+      +Text bailmentHash
+    }
+    class ReceiptMintRequest {
+      <<template sig host, obs ops>>
+      +Text requestId
+      +Text passportId
+      +Int gpuHours
+      +Time expiry
+      +MintRequest_Cancel() Unit [ctl host]
+      +MintRequest_Fill(receiptId, custodian, bailmentHash) ContractId WarehouseReceipt [ctl ops]
+    }
+    class IssuerDelegation {
+      <<template sig ops, obs issuer>>
+      +Party issuer
+      +Bool active
+      +Mode mode
+      +Issuer_ApproveMint(requestCid, capacityCid, passportCid, attestationCid, credentialCid, freezeCid, mintTime, receiptId) ContractId WarehouseReceipt [nc, ctl issuer]
+    }
+    class WarehouseReceipt {
+      <<template sig registry, owner, obs custodian>>
+      +Text receiptId
+      +Text sku
+      +Numeric18 gpuHours
+      +Time expiry
+      +Receipt_OfferTransfer(newOwner) ContractId ReceiptTransferOffer [ctl owner]
+      +Receipt_Split(hours) ReceiptPair [ctl owner]
+    }
+    class ReceiptTransferOffer {
+      <<template sig registry, owner, obs newOwner>>
+      +Party newOwner
+      +ReceiptOffer_Accept(credentialCid, freezeCid) ContractId WarehouseReceipt [ctl newOwner]
+      +ReceiptOffer_Withdraw() Unit [ctl owner]
+    }
+    class PledgedReceipt {
+      <<template sig registry, owner, obs custodian>>
+      +PoolId poolId
+      +Text positionId
+      +Numeric18 gpuHours
+      +Time expiry
+      +Pledged_Release(hours) LotAndRemainder [ctl registry]
+    }
+    class PoolConfig {
+      <<template sig ops>>
+      +PoolConfigData config
+    }
+    class PoolLedger {
+      <<template sig ops>>
+      +PoolId poolId
+      +MarketState market
+      +VaultState vault
+      +List~ContractId Holding~ poolCashCids
+      +Int batchSeq
+      +Time lastBatchAt
+      +PoolLedger_ApplyBatch(args) BatchResult [ctl ops, via Batch_Apply]
+      +PoolLedger_Escape(args) BatchResult [ctl ops, via PoolIntent_Escape]
+    }
+    class TreasuryLedger {
+      <<template sig ops, obs treasury, petahour>>
+      +TreasuryState state
+      +List~ContractId Holding~ cashCids
+      +TreasuryLedger_Replace(state, cashCids) ContractId TreasuryLedger [ctl ops]
+    }
+    class LoanPosition {
+      <<template sig ops, borrower>>
+      +Text positionId
+      +Numeric0 borrowShares
+      +Numeric18 collateralHours
+      +Numeric0 feePaidUpTo
+      +Int version
+      +LoanPosition_Apply(next) ContractId LoanPosition [ctl ops]
+      +LoanPosition_Close() Unit [ctl ops]
+    }
+    class TrancheHolding {
+      <<template sig ops, owner>>
+      +Tranche tranche
+      +Numeric12 shares
+      +Int generation
+      +Holding_Split(part) HoldingPair [ctl owner]
+      +Holding_Merge(others) ContractId TrancheHolding [ctl owner]
+      +Holding_OfferTransfer(newOwner) ContractId HoldingTransferOffer [ctl owner]
+      +TrancheHolding_Burn() Unit [ctl ops, owner]
+      +TrancheHolding_BurnStale(currentGeneration) Unit [ctl ops]
+    }
+    class HoldingTransferOffer {
+      <<template sig ops, owner, obs newOwner>>
+      +Party newOwner
+      +HoldingOffer_Accept(credentialCid, freezeCid) ContractId TrancheHolding [ctl newOwner]
+      +HoldingOffer_Withdraw() Unit [ctl owner]
+    }
+    class IntentFactory {
+      <<template sig ops>>
+      +PoolId poolId
+      +Bool paused
+      +RelTime maxTtl
+      +IntentFactory_Submit(requester, intentId, op, allocationCid, credentialCid, requestedAt, deadline) ContractId PoolIntent [nc, ctl requester]
+    }
+    class PoolIntent {
+      <<template sig requester, ops>>
+      +Text intentId
+      +IntentOp op
+      +Optional~ContractId Allocation~ allocationCid
+      +Time requestedAt
+      +Time deadline
+      +PoolIntent_Fill(plan, batchRef) FillOutcome [ctl ops]
+      +PoolIntent_Reject(rejection, batchRef) Unit [ctl ops]
+      +PoolIntent_Cancel() Unit [ctl requester]
+      +PoolIntent_Escape(ledgerCid, args) BatchResult [nc, ctl requester]
+    }
+    class LicenceLedger {
+      <<template sig ops, obs petahour>>
+      +Numeric0 loanSeconds
+      +Numeric0 licenceDue
+      +Licence_Replace(next) ContractId LicenceLedger [ctl ops]
+    }
+    class CuratorFeeLedger {
+      <<template sig ops, obs curator, treasury>>
+      +Numeric0 curatorFeeShares
+      +Numeric0 highWater
+      +Curator_Replace(next) ContractId CuratorFeeLedger [ctl ops]
+    }
+    class PoolSnapshot {
+      <<template sig ops, obs readers>>
+      +Int batchSeq
+      +Numeric0 senior
+      +Numeric0 firstLoss
+      +Decimal poolCash
+      +Snapshot_Replace(next) ContractId PoolSnapshot [ctl ops]
+    }
+    class ReserveAttestation {
+      <<template sig attestor, obs ops>>
+      +Decimal holdingsTotal
+      +Decimal claimedTotal
+      +Bool matches
+    }
+    class LiquidationOpportunity {
+      <<template sig ops, obs monitor, liquidators>>
+      +Party borrower
+      +Numeric0 debt
+      +Numeric0 maxBorrow
+      +Int quoteRoundId
+      +Opportunity_Expire() Unit [ctl monitor]
+    }
+    class StandingBid {
+      <<template sig liquidator, obs ops>>
+      +ContractId Holding lockedCid
+      +Decimal maxRepayPerFill
+      +Decimal maxPricePerHour
+      +Time expiresAt
+      +StandingBid_Fill(plan, batchRef) BidAndOutcome [ctl ops]
+      +StandingBid_Cancel() Unit [ctl liquidator]
+    }
+  }
+  UsdcxHolding ..|> Holding : implements
+  UsdcxAllocation ..|> Allocation : implements
+  UsdcxRules ..|> CashRegistry : implements
+  UsdcxPreapproval ..|> AnyPreapproval : implements
+  WarehouseReceipt ..|> Holding : implements
+  TrancheHolding ..|> Holding : implements
+  TcpiFeed --> TcpiRound : Publish creates
+  AttestationState --> PodAttestation : Record creates
+  OpsRules --> OpsVote : Propose
+  OpsRules --> PoolConfig : CreatePool
+  OpsRules --> PoolLedger : CreatePool
+  OpsRules --> IntentFactory : CreatePool, SetIntentsPaused
+  OpsRules --> BatcherDelegation : CreatePool, RotateBatcher
+  OpsRules --> IssuerDelegation : CreateIssuerDelegation
+  OpsRules --> MonitorDelegation : CreateMonitorDelegation
+  OpsRules --> OracleConfig : SetOracleConfig
+  OpsRules --> PassportIndex : RegisterPassport
+  ComplianceDelegation --> LabsMember : Issue, Renew
+  ComplianceDelegation --> FreezeList : Freeze, Unfreeze
+  ComplianceDelegation ..> ScreeningResult : consumes
+  PassportIndex --> CapacityRegistry : Register
+  IssuerDelegation --> CapacityRegistry : encumber
+  IssuerDelegation --> ReceiptMintRequest : Fill
+  IssuerDelegation ..> ComputePassport : fetch
+  IssuerDelegation ..> PodAttestation : fetch
+  ReceiptMintRequest --> WarehouseReceipt : creates
+  ReceiptMintRequest ..> BailmentRecord : bailmentCid
+  WarehouseReceipt --> ReceiptTransferOffer : OfferTransfer
+  BatcherDelegation --> PoolLedger : ApplyBatch
+  MonitorDelegation --> LiquidationOpportunity : Flag
+  OracleConfig ..> TcpiFeed : quote
+  PoolLedger ..> PoolConfig : fetch
+  PoolLedger ..> FreezeList : fetch
+  PoolLedger --> PoolIntent : Fill, Reject
+  PoolLedger --> LoanPosition : Apply
+  PoolLedger --> TreasuryLedger : Replace
+  PoolLedger --> StandingBid : Fill
+  PoolLedger --> PoolSnapshot : at settle
+  PoolLedger --> LicenceLedger : at settle
+  PoolLedger --> CuratorFeeLedger : at settle
+  PoolLedger --> CashRegistry : payouts
+  IntentFactory --> PoolIntent : Submit
+  PoolIntent --> Allocation : execute, cancel
+  PoolIntent --> TrancheHolding : mint, burn
+  PoolIntent --> PledgedReceipt : post
+  PoolIntent --> PoolLedger : Escape
+  LoanPosition o-- PledgedReceipt : pledgedCids
+  TrancheHolding --> HoldingTransferOffer : OfferTransfer
+  LiquidationOpportunity ..> LoanPosition : positionCid
+  StandingBid ..> Holding : lockedCid
+  ReserveAttestation ..> PoolSnapshot : snapshotRefs

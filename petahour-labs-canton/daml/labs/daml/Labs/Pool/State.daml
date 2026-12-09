@@ -1,0 +1,145 @@
+-- | The pool's state records (BUILD_SPEC b.9.3). Pure data: no templates here.
+--
+-- One pool on Ethereum was three contracts with storage (the market, the senior vault and
+-- its first-loss tranche) plus the Labs treasury. On Canton the same numbers are fields of
+-- a few records carried by labs-ops-signed contracts (`PoolLedger`, `TreasuryLedger`,
+-- `LoanPosition`, written by a later stage):
+--
+--   * `MarketState`   = IsolatedLendingMarket storage (totals, accrual clock, bad debt);
+--   * `VaultState`    = ComputeCreditVault + FirstLossTranche storage;
+--   * `TreasuryState` = LabsTreasury's cash and the licence already paid;
+--   * `PositionState` = one borrower's market position (`borrowShares`, `collateral`,
+--                       `feePaidUpTo`) plus the pledged receipt lots behind it.
+--
+-- "Merged ledger": the vault is the market's ONLY supplier, so the vault's market supply
+-- shares are simply `tSS` (no per-supplier map). This fixes the double-count of issue #14
+-- by construction.
+--
+-- Every quantity is an `Atom` (Numeric 0, an integer): USD in 1e-6, shares in 1e-12,
+-- GPU-hours in 1e-18, rates in 1e-18 (WAD). See BUILD_SPEC 0.6.
+--
+-- Per-user balances (senior and first-loss shares) are NOT here. They are separate
+-- `TrancheHolding` contracts owned by the users: there is no per-user map on any hot
+-- contract, so concurrent users never contend on one record.
+module Labs.Pool.State
+  ( MarketState(..)
+  , VaultState(..)
+  , TreasuryState(..)
+  , PositionState(..)
+  , Waterfall(..)
+  , PoolState(..)
+  , newMarket
+  , newVault
+  , emptyTreasury
+  , emptyPosition
+  , newPoolState
+  , allNonNegative
+  , negativeFields
+  ) where
+
+import Labs.Math (Atom)
+import Labs.Receipts (PledgedLot, PledgedReceipt)
+
+-- | The isolated lending market (Morpho Blue shaped). The vault is its only supplier.
+data MarketState = MarketState with
+    tSA : Atom                -- ^ total supply assets
+    tSS : Atom                -- ^ total supply shares (== the vault's shares)
+    tBA : Atom                -- ^ total borrow assets
+    tBS : Atom                -- ^ total borrow shares
+    lastAccrual : Time        -- ^ the market's interest clock
+    loanSeconds : Atom        -- ^ sum of loan balance x seconds (drives the licence)
+    badDebtTotal : Atom       -- ^ cumulative bad debt, read by the vault's waterfall
+    marketCash : Atom         -- ^ tokens the market holds; invariant marketCash >= tSA - tBA
+  deriving (Eq, Show)
+
+-- | The senior vault and the first-loss tranche's book.
+data VaultState = VaultState with
+    idle : Atom               -- ^ vault cash not lent to the market
+    seniorSupply : Atom       -- ^ senior share atoms, curator fee shares included
+    curatorFeeShares : Atom   -- ^ of which held in the treasury book
+    firstLossCapital : Atom   -- ^ what the tranche is owed, as of the last settlement
+    highWater : Atom          -- ^ assets the curator has been paid on, adjusted for flows
+    hurdleIndex : Atom        -- ^ the senior share price the hurdle allows (WAD at launch)
+    lastSettled : Time
+    badDebtBooked : Atom      -- ^ market bad debt already split between the tranches
+    badDebtCovered : Atom     -- ^ the part of it first-loss capital took
+    flSupply : Atom           -- ^ first-loss share atoms of the CURRENT generation
+    flGeneration : Int        -- ^ bumped by OpClearWorthless (replaces Solidity's holder list)
+  deriving (Eq, Show)
+
+-- | LabsTreasury: origination fees, collected curator fees, co-investment cash.
+data TreasuryState = TreasuryState with
+    cash : Atom
+    licencePaid : Atom
+  deriving (Eq, Show)
+
+-- | One borrower position. `collateral` is in hour atoms (1e18 per GPU-hour). `lots` are
+-- the pledged receipts behind it, kept so a receipt's provenance (passport, expiry,
+-- bailment) travels with the collateral; they are released FIFO by expiry.
+data PositionState = PositionState with
+    borrowShares : Atom
+    collateral : Atom
+    feePaidUpTo : Atom        -- ^ the debt balance origination has already been paid on
+    lots : [(ContractId PledgedReceipt, PledgedLot)]
+  deriving (Eq, Show)
+
+-- | `ComputeCreditVault.waterfall()`: the split of the pool, recomputed on every read.
+data Waterfall = Waterfall with
+    pool : Atom               -- ^ vault cash plus the market position
+    absorbed : Atom           -- ^ new credit losses taken by first-loss capital
+    mark : Atom               -- ^ high-water mark once those losses are written off
+    fee : Atom                -- ^ the curator's fee, in assets
+    excess : Atom             -- ^ what senior shares earned above their hurdle
+    firstLoss : Atom          -- ^ the first-loss claim after all of the above
+    senior : Atom             -- ^ senior shares' value, curator's fee included
+  deriving (Eq, Show)
+
+-- | Everything one pool item can change (the treasury book included).
+data PoolState = PoolState with
+    market : MarketState
+    vault : VaultState
+    treasury : TreasuryState
+  deriving (Eq, Show)
+
+-- | A fresh market whose interest clock starts at `t`.
+newMarket : Time -> MarketState
+newMarket t = MarketState with
+  tSA = 0.0; tSS = 0.0; tBA = 0.0; tBS = 0.0; lastAccrual = t
+  loanSeconds = 0.0; badDebtTotal = 0.0; marketCash = 0.0
+
+-- | A fresh vault: hurdle index at WAD, settlement clock at `t`.
+newVault : Time -> VaultState
+newVault t = VaultState with
+  idle = 0.0; seniorSupply = 0.0; curatorFeeShares = 0.0; firstLossCapital = 0.0
+  highWater = 0.0; hurdleIndex = 1000000000000000000.0; lastSettled = t
+  badDebtBooked = 0.0; badDebtCovered = 0.0; flSupply = 0.0; flGeneration = 0
+
+-- | An empty treasury book.
+emptyTreasury : TreasuryState
+emptyTreasury = TreasuryState with cash = 0.0; licencePaid = 0.0
+
+-- | A position with nothing in it (a borrower's first touch).
+emptyPosition : PositionState
+emptyPosition = PositionState with borrowShares = 0.0; collateral = 0.0; feePaidUpTo = 0.0; lots = []
+
+-- | A freshly created pool at time `t` (Python `new_pool`).
+newPoolState : Time -> PoolState
+newPoolState t = PoolState with market = newMarket t; vault = newVault t; treasury = emptyTreasury
+
+-- | Names of the atom fields that are negative (empty when the state is well formed).
+negativeFields : MarketState -> VaultState -> [Text]
+negativeFields m v =
+  [ n | (n, x) <- [ ("market.tSA", m.tSA), ("market.tSS", m.tSS), ("market.tBA", m.tBA)
+                  , ("market.tBS", m.tBS), ("market.loanSeconds", m.loanSeconds)
+                  , ("market.badDebtTotal", m.badDebtTotal), ("market.marketCash", m.marketCash)
+                  , ("vault.idle", v.idle), ("vault.seniorSupply", v.seniorSupply)
+                  , ("vault.curatorFeeShares", v.curatorFeeShares)
+                  , ("vault.firstLossCapital", v.firstLossCapital), ("vault.highWater", v.highWater)
+                  , ("vault.hurdleIndex", v.hurdleIndex), ("vault.badDebtBooked", v.badDebtBooked)
+                  , ("vault.badDebtCovered", v.badDebtCovered), ("vault.flSupply", v.flSupply) ]
+      , x < 0.0 ]
+    ++ [ "vault.flGeneration" | v.flGeneration < 0 ]
+
+-- | True when no atom field is negative (the `PoolLedger` `ensure` clause, b.9.7).
+allNonNegative : MarketState -> VaultState -> Bool
+allNonNegative m v = null (negativeFields m v)

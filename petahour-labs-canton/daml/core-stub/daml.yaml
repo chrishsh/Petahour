@@ -1,0 +1,12 @@
+# Stub of the Petahour core (sister entity) contracts that Labs reads but never signs:
+# the TCPI price feed and the compute passports / pod attestations.
+sdk-version: 3.7.5
+name: petahour-core-stub
+version: 0.1.0
+source: daml
+dependencies:
+  - daml-prim
+  - daml-stdlib
+build-options:
+  - --ghc-option=-Wunused-binds
+  - --ghc-option=-Wunused-matches

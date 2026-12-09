@@ -1,0 +1,263 @@
+-- Copyright (c) 2026 Petahour Labs. Demo code for a proof of concept.
+-- SPDX-License-Identifier: Apache-2.0
+
+-- | T-ESC (BUILD_SPEC c.2, b.9.10 / b.13) and the ledger-level T-TIME rows: the escape
+-- lanes when the batcher is stale, and the time boundaries the ledger enforces.
+--
+-- The escape lane in one paragraph: `PoolLedger` is single-writer (only labs-ops signs
+-- it and only the batcher rolls it forward). If the batcher stops, a user must still be
+-- able to get out. So once ledger time is STRICTLY after lastBatchAt + escapeGrace (2 d),
+-- the requester of a risk-reducing intent may apply it alone, as controller of
+-- `PoolLedger_Escape`, as a one-item Strict batch. The user sees none of labs-ops's
+-- contracts, so `Test.Setup.tryEscape` attaches them by explicit disclosure.
+--
+-- Lanes (Labs.Pool.Escape.escapeLaneOf):
+--   settle escape       OpSettle                                (T-ESC-03)
+--   direct repay        OpRepay                                 (T-ESC-02)
+--   licence ForceSweep  OpPayLicence (Petahour itself may call)  (T-ESC-04)
+--   exits               withdraw / redeem / collateral release  (T-ESC-01)
+--   liquidation         OpLiquidate
+-- Anything else (deposit, borrow, curator moves) is refused with EscapeNotOpen
+-- reason notRiskReducing; the requester can always cancel its own intent (T-ESC-05).
+--
+-- Remember: an intent lives at most 1 d (maxTtl), so a test that waits 2 d for the lane
+-- to open submits a FRESH intent after the wait.
+module Test.Escape where
+
+import Daml.Script
+import DA.Foldable (forA_)
+import DA.Time (addRelTime, convertMicrosecondsToRelTime, convertRelTimeToMicroseconds, seconds, subTime)
+
+import Labs.Governance (MonitorDelegation, Monitor_Flag(..), OpsAction(..), OpsResult(..))
+import Labs.Liquidation (LiquidationOpportunity(..))
+import Labs.Pool.Escape (EscapeLane(..), escapeLaneOf, escapeOpensAt)
+import Labs.Pool.Intent (FillOutcome(..), IntentOp(..), PoolIntent_Cancel(..))
+import Labs.Pool.IntentOp (isRiskReducing)
+import Labs.Pool.Ledger (BatchResult(..))
+import Labs.Pool.Snapshot (PoolSnapshot(..))
+import Labs.Types
+import Labs.Units (atomsToUsd, usdToAtoms)
+import Test.Setup
+
+-- ---------------------------------------------------------------------------------------
+-- Helpers
+-- ---------------------------------------------------------------------------------------
+
+-- | escapeGrace of the c.0 pool config, in seconds.
+graceSeconds : Int
+graceSeconds = 2 * 86400
+
+-- | The ledger's batch sequence number now.
+seqNow : World -> Script Int
+seqNow w = do
+  (_, l) <- ledgerOf w defaultPoolId
+  pure l.batchSeq
+
+-- | Seconds from `a` to `b`.
+secondsFrom : Time -> Time -> Int
+secondsFrom a b = convertRelTimeToMicroseconds (subTime b a) / 1000000
+
+-- | Seconds until lastBatchAt + escapeGrace (0 or negative once reached).
+secondsToGraceEnd : World -> Script Int
+secondsToGraceEnd w = do
+  (_, l) <- ledgerOf w defaultPoolId
+  now <- getTime
+  pure (secondsFrom now l.lastBatchAt + graceSeconds)
+
+-- | The single fill of an escape result.
+escapeFill : BatchResult -> Script FillOutcome
+escapeFill r = case r.outcomes of
+  [o] -> filledOf o
+  os -> abort ("expected one outcome, got " <> show (length os))
+
+-- | F-LEND plus a 1,000 borrow by borrower1 on p1 (the setup of the T-ESC rows).
+fLendBorrowed : World -> Script ()
+fLendBorrowed w = do
+  fLendOn w defaultPoolId
+  _ <- single w w.borrower1 (OpBorrow "p1" 1000.0 5.0)
+  pure ()
+
+-- ---------------------------------------------------------------------------------------
+-- T-ESC
+-- ---------------------------------------------------------------------------------------
+
+-- | T-ESC-01 (+ T-TIME boundary): the lane opens STRICTLY after lastBatchAt + 2 d.
+-- 10 s before: EscapeNotOpen (batcherLive). Exactly at the boundary: still closed. One
+-- second later the very same intent escapes (a senior exit) and batchSeq advances.
+t_esc_01_notOpenBeforeGrace : Script ()
+t_esc_01_notOpenBeforeGrace = script do
+  w <- setupWorld Parity defaultParams
+  _ <- single w w.senior1 (OpSeniorDeposit 1000.0)
+  (_, l) <- ledgerOf w defaultPoolId
+  assertEqual "escapeOpensAt = lastBatchAt + 2 d"
+    (addRelTime l.lastBatchAt (seconds graceSeconds)) (escapeOpensAt l.lastBatchAt (seconds graceSeconds))
+  hs <- map fst <$> holdingsIn w defaultPoolId w.senior1 Senior
+  left <- secondsToGraceEnd w
+  advance (left - 10)
+  early <- submitIntent w w.senior1 "esc01a" (OpSeniorWithdraw 100.0 hs)
+  expectLabsErrorMeta "EscapeNotOpen" [("reason", "batcherLive")] (tryEscape w w.senior1 early)
+  advance 10
+  assertEqual "exactly at the boundary" 0 =<< secondsToGraceEnd w
+  expectLabsErrorMeta "EscapeNotOpen" [("reason", "batcherLive")] (tryEscape w w.senior1 early)
+  advance 1
+  seq0 <- seqNow w
+  cash0 <- cashOf w w.senior1
+  r <- expectOk "escape at boundary + 1 s" (tryEscape w w.senior1 early)
+  f <- escapeFill r
+  assertAtoms "paid 100" (usdToAtoms 100.0) f.assetsOut 0.0
+  assertEqual "seq + 1" (seq0 + 1) =<< seqNow w
+  assertEqual "cash + 100" (cash0 + 100.0) =<< cashOf w w.senior1
+  checkReserve w
+
+-- | T-ESC-02: direct repay. The batcher is gone for 2 d + 1 s; borrower1 repays 100 of
+-- its own loan through the escape lane; the position's debt shrinks and batchSeq moves.
+t_esc_02_directRepay : Script ()
+t_esc_02_directRepay = script do
+  w <- setupWorld Parity defaultParams
+  fLendBorrowed w
+  Some (_, p0) <- positionOf w defaultPoolId w.borrower1 "p1"
+  advance (graceSeconds + 1)
+  repayI <- submitIntent w w.borrower1 "esc02" (OpRepay "p1" 100.0)
+  seq0 <- seqNow w
+  r <- expectOk "repay escape" (tryEscape w w.borrower1 repayI)
+  f <- escapeFill r
+  assertAtoms "repaid 100" (usdToAtoms 100.0) f.repaid 0.0
+  assertAtoms "no refund" 0.0 f.refund 0.0
+  Some (_, p1) <- positionOf w defaultPoolId w.borrower1 "p1"
+  assertTrue "borrow shares fell" (p1.borrowShares < p0.borrowShares)
+  assertEqual "seq + 1" (seq0 + 1) =<< seqNow w
+  checkReserve w
+
+-- | T-ESC-03: settle escape. Anyone may settle a stale pool; the vault's lastSettled is
+-- the escape time and the PoolSnapshot satellite (b.9.11) is refreshed in the same
+-- transaction (asOf = now, batchSeq = the new sequence number).
+t_esc_03_settleEscape : Script ()
+t_esc_03_settleEscape = script do
+  w <- setupWorld Parity defaultParams
+  fLendBorrowed w
+  advance (graceSeconds + 1)
+  now <- getTime
+  settleI <- submitIntent w w.anyone "esc03" OpSettle
+  r <- expectOk "settle escape" (tryEscape w w.anyone settleI)
+  _ <- escapeFill r
+  (_, l) <- ledgerOf w defaultPoolId
+  assertEqual "lastSettled = now" now l.vault.lastSettled
+  [(_, snap)] <- query @PoolSnapshot w.ops
+  assertEqual "snapshot asOf" now snap.asOf
+  assertEqual "snapshot seq" l.batchSeq snap.batchSeq
+  assertEqual "result satellites = the live ones" True (r.satellites /= None)
+  checkReserve w
+
+-- | T-ESC-04: licence ForceSweep. Petahour (not a Labs member, no credential) submits
+-- OpPayLicence itself and applies it through the escape lane: the accrued licence is
+-- paid to Petahour's preapproval and recorded in the treasury book.
+t_esc_04_licenceForceSweep : Script ()
+t_esc_04_licenceForceSweep = script do
+  w <- setupWorld Parity defaultParams
+  fLendBorrowed w
+  advance (graceSeconds + 1)
+  payI <- submitIntent w w.petahour "esc04" OpPayLicence
+  cash0 <- cashOf w w.petahour
+  (_, t0) <- treasuryOf w defaultPoolId
+  r <- expectOk "licence escape" (tryEscape w w.petahour payI)
+  f <- escapeFill r
+  assertTrue "licence accrued over 2 d is paid" (f.assetsOut > 0.0)
+  assertEqual "petahour paid" (cash0 + atomsToUsd f.assetsOut) =<< cashOf w w.petahour
+  (_, t1) <- treasuryOf w defaultPoolId
+  assertAtoms "licencePaid recorded" (t0.state.licencePaid + f.assetsOut) t1.state.licencePaid 0.0
+  checkReserve w
+
+-- | T-ESC-05: a borrow is never an escape (EscapeNotOpen, notRiskReducing), nor is a
+-- deposit; `PoolIntent_Cancel` by the requester returns the deposit's locked funds.
+t_esc_05_borrowNotEscapable : Script ()
+t_esc_05_borrowNotEscapable = script do
+  w <- setupWorld Parity defaultParams
+  fLendOn w defaultPoolId
+  advance (graceSeconds + 1)
+  borrowI <- submitIntent w w.borrower1 "esc05a" (OpBorrow "p1" 100.0 1.0)
+  expectLabsErrorMeta "EscapeNotOpen" [("reason", "notRiskReducing")] (tryEscape w w.borrower1 borrowI)
+  submit w.borrower1 do exerciseCmd borrowI PoolIntent_Cancel
+  cash0 <- cashOf w w.senior2
+  depositI <- submitIntent w w.senior2 "esc05b" (OpSeniorDeposit 250.0)
+  assertEqual "250 locked" 250.0 =<< lockedCashOf w w.senior2
+  expectLabsErrorMeta "EscapeNotOpen" [("reason", "notRiskReducing")] (tryEscape w w.senior2 depositI)
+  submit w.senior2 do exerciseCmd depositI PoolIntent_Cancel
+  assertEqual "nothing locked" 0.0 =<< lockedCashOf w w.senior2
+  assertEqual "cash back" cash0 =<< cashOf w w.senior2
+
+-- | Additional: the lane table agrees with `isRiskReducing` for every operation, and an
+-- operation has a lane iff it is risk-reducing.
+t_esc_06_laneTableMatchesRiskReducing : Script ()
+t_esc_06_laneTableMatchesRiskReducing = script do
+  w <- setupWorld Parity defaultParams
+  let ops =
+        [ OpSeniorDeposit 1.0, OpSeniorWithdraw 1.0 [], OpSeniorRedeem 1.0 [], OpFirstLossDeposit 1.0
+        , OpFirstLossWithdraw 1.0 [], OpFirstLossRedeem 1.0 [], OpPostCollateral "p" []
+        , OpWithdrawCollateral "p" 1.0, OpBorrow "p" 1.0 1.0, OpRepay "p" 1.0
+        , OpLiquidate w.borrower1 "p" 1.0 1.0, OpCuratorAllocate 1.0, OpCuratorDeallocate 1.0
+        , OpCollectCuratorFees 1.0, OpPayLicence, OpSettle, OpClearWorthless, OpTreasuryCoInvest 1.0
+        , OpTreasuryFund 1.0, OpTreasuryWithdraw 1.0, OpTreasuryRedeemFirstLoss 1.0 [], OpDonate 1.0 ]
+  forA_ ops \op -> assertEqual ("lane iff risk-reducing: " <> show op) (isRiskReducing op) (escapeLaneOf op /= None)
+  assertEqual "settle lane" (Some LaneSettle) (escapeLaneOf OpSettle)
+  assertEqual "repay lane" (Some LaneRepay) (escapeLaneOf (OpRepay "p" 1.0))
+  assertEqual "licence lane" (Some LaneForceSweep) (escapeLaneOf OpPayLicence)
+  assertEqual "borrow: none" None (escapeLaneOf (OpBorrow "p" 1.0 1.0))
+
+-- ---------------------------------------------------------------------------------------
+-- T-TIME on the ledger
+-- ---------------------------------------------------------------------------------------
+
+-- | A monitor delegation for the default pool (liquidators: liquidator1).
+monitorOf : World -> Script (ContractId MonitorDelegation)
+monitorOf w = do
+  r <- opsVote w CreateMonitorDelegation with monitor = w.monitor; poolId = defaultPoolId; liquidators = [w.liquidator1]
+  case r of
+    MonitorDelegationCreated {monitorDelegationCid} -> pure monitorDelegationCid
+    _ -> abort ("unexpected " <> show r)
+
+-- | `Monitor_Flag` of borrower1's position `positionId` at `flagTime`.
+tryFlag : World -> ContractId MonitorDelegation -> Text -> Time -> Script (Either SubmitError (ContractId LiquidationOpportunity))
+tryFlag w mcid positionId flagTime = do
+  (ledgerCid, _) <- ledgerOf w defaultPoolId
+  Some (positionCid, _) <- positionOf w defaultPoolId w.borrower1 positionId
+  (feedCid, _) <- currentFeed w
+  trySubmit (actAs w.monitor <> readAs w.ops) do
+    exerciseCmd mcid Monitor_Flag with ledgerCid; positionCid; feedCid; flagTime
+
+-- | T-TIME (ledger): Monitor_Flag's explicit flagTime must be whole seconds and lie in
+-- [ledger time - 59 s, ledger time]: one second in the future or 60 s in the past is
+-- LedgerTimeSkew; 59 s in the past is accepted.
+t_time_10_flagLedgerTimeSkew : Script ()
+t_time_10_flagLedgerTimeSkew = script do
+  w <- setupWorld Parity defaultParams
+  fLendBorrowed w
+  mcid <- monitorOf w
+  advance 1
+  _ <- publish w 1.472 True                      -- p1 becomes liquidatable
+  advance 120
+  now <- getTime
+  _ <- expectLabsError "LedgerTimeSkew" (tryFlag w mcid "p1" (plusSeconds now 1))
+  _ <- expectLabsError "LedgerTimeSkew" (tryFlag w mcid "p1" (plusSeconds now (-60)))
+  _ <- expectLabsError "LedgerTimeSkew" (tryFlag w mcid "p1" (addRelTime now (convertMicrosecondsToRelTime (-500000))))
+  _ <- expectOk "59 s back" (tryFlag w mcid "p1" (plusSeconds now (-59)))
+  _ <- expectOk "now" (tryFlag w mcid "p1" now)
+  pure ()
+
+-- | T-TIME (ledger): a print of age exactly maxStaleness (172,800 s) is fresh; one
+-- second later Monitor_Flag fails closed with StalePrice.
+t_time_11_flagStalePriceBoundary : Script ()
+t_time_11_flagStalePriceBoundary = script do
+  w <- setupWorld Parity defaultParams
+  fLendBorrowed w
+  mcid <- monitorOf w
+  advance 1
+  _ <- publish w 1.472 True
+  advance 172800
+  now <- getTime
+  o <- expectOk "age 172800 s is fresh" (tryFlag w mcid "p1" now)
+  Some opp <- queryContractId w.monitor o
+  assertTrue "flagged: debt > maxBorrow" (opp.debt > opp.maxBorrow)
+  advance 1
+  now' <- getTime
+  _ <- expectLabsError "StalePrice" (tryFlag w mcid "p1" now')
+  pure ()

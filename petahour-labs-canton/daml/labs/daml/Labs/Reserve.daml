@@ -1,0 +1,38 @@
+-- | Daily proof of reserves (BUILD_SPEC b.11, security control SC-22).
+--
+-- Every pool keeps its cash in USDCx holdings owned by `labs-ops`; the pool ledger only
+-- TRACKS how much belongs to which pool. Once a day the cash registry's admin (MockUsdcx in
+-- the PoC) or the custodian publishes a `ReserveAttestation`:
+--   * `holdingsTotal`: the sum of USDCx holdings owned by labs-ops (what really exists);
+--   * `claimedTotal`:  the sum over pools of `PoolSnapshot.poolCash` plus treasury cash
+--                      (what Labs says it holds);
+--   * `matches`:       holdingsTotal == claimedTotal.
+-- The same equality is also checked on-ledger at the end of every batch (T-RES-01).
+--
+-- Daml concept: an `ensure` clause is a template invariant checked whenever the contract
+-- is created, so the attestor cannot publish `matches = True` next to unequal totals: the
+-- flag is a derived fact, not an opinion.
+module Labs.Reserve
+  ( ReserveAttestation(..)
+  , reserveMatches
+  ) where
+
+-- | True when tracked pool cash equals the holdings that back it.
+reserveMatches : Decimal -> Decimal -> Bool
+reserveMatches holdingsTotal claimedTotal = holdingsTotal == claimedTotal
+
+-- | One day's reserve attestation. Signed by the attestor, observed by ops.
+template ReserveAttestation
+  with
+    attestor : Party
+    ops : Party
+    asOf : Time
+    holdingsTotal : Decimal
+    claimedTotal : Decimal
+    snapshotRefs : [Text]       -- ^ the pool snapshots (and treasury) that make up claimedTotal
+    matches : Bool
+  where
+    signatory attestor
+    observer ops
+    ensure holdingsTotal >= 0.0 && claimedTotal >= 0.0
+           && matches == reserveMatches holdingsTotal claimedTotal

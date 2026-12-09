@@ -1,0 +1,8 @@
+# Runtime and test dependencies of offchain/petahour_canton (pip install -r requirements.txt).
+requests
+cryptography
+pandas
+matplotlib
+pytest>=7
+# Optional: fast Keccak-256. Without it the package falls back to its pure-Python Keccak-f[1600].
+pycryptodome

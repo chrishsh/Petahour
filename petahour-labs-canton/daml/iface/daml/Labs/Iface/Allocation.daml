@@ -1,0 +1,98 @@
+-- | The CIP-56 `Allocation` interface (BUILD_SPEC b.1).
+--
+-- Canton concept: an *allocation* is cash that a sender has reserved (locked) for one leg
+-- of a settlement run by an *executor*. It is the token-standard building block for
+-- delivery-versus-payment: the executor later executes all legs of a trade in one Daml
+-- transaction, so either every leg settles or none does (atomicity comes from the
+-- transaction, not from an escrow account).
+--
+-- Authorisation model (the core Daml idea): a choice can only create or archive contracts
+-- whose signatories are among the choice's authorisers (the contract's signatories plus
+-- the choice controllers). `Allocation_ExecuteTransfer` therefore needs the executor, the
+-- sender and the receiver as controllers; an app such as Petahour Labs supplies the user's
+-- authority from the user's signed intent contract and its own as executor.
+--
+-- `Allocation_Withdraw` lets the sender take the funds back, but implementations MUST
+-- refuse before `settleBefore` (the lock protects the executor's settlement window).
+module Labs.Iface.Allocation
+  ( TransferLeg(..)
+  , SettlementInfo(..)
+  , AllocationSpecification(..)
+  , AllocationView(..)
+  , Allocation_ExecuteTransferResult(..)
+  , Allocation(..)
+  , Allocation_ExecuteTransfer(..)
+  , Allocation_Cancel(..)
+  , Allocation_Withdraw(..)
+  ) where
+
+import Labs.Iface.Types
+import Labs.Iface.Holding
+
+-- | One movement of one instrument from `sender` to `receiver`.
+data TransferLeg = TransferLeg with
+    sender : Party
+    receiver : Party
+    amount : Decimal
+    instrumentId : InstrumentId
+    meta : Metadata
+  deriving (Eq, Show)
+
+-- | The settlement this leg belongs to, and its deadlines.
+data SettlementInfo = SettlementInfo with
+    executor : Party        -- ^ party that will execute (settle) the legs
+    settlementRef : Text    -- ^ app-level reference, for example a Labs intent id
+    requestedAt : Time      -- ^ when the settlement was requested
+    allocateBefore : Time   -- ^ deadline for allocating funds
+    settleBefore : Time     -- ^ deadline for executing; the sender may withdraw afterwards
+    meta : Metadata
+  deriving (Eq, Show)
+
+-- | Full description of what an allocation reserves.
+data AllocationSpecification = AllocationSpecification with
+    settlement : SettlementInfo
+    transferLegId : Text
+    transferLeg : TransferLeg
+  deriving (Eq, Show)
+
+-- | View of an allocation: its specification and the holdings that back it.
+data AllocationView = AllocationView with
+    allocation : AllocationSpecification
+    holdingCids : [ContractId Holding]
+    meta : Metadata
+  deriving (Eq, Show)
+
+-- | Result of executing a leg: the receiver's new holdings.
+data Allocation_ExecuteTransferResult = Allocation_ExecuteTransferResult with
+    receiverHoldingCids : [ContractId Holding]
+    meta : Metadata
+  deriving (Eq, Show)
+
+-- | Reserved funds for one settlement leg. Registries implement the three methods.
+interface Allocation where
+  viewtype AllocationView
+
+  allocation_executeTransferImpl : ContractId Allocation -> Allocation_ExecuteTransfer -> Update Allocation_ExecuteTransferResult
+  allocation_cancelImpl : ContractId Allocation -> Allocation_Cancel -> Update ()
+  allocation_withdrawImpl : ContractId Allocation -> Allocation_Withdraw -> Update ()
+
+  -- | Settle the leg: the locked funds become the receiver's holding.
+  choice Allocation_ExecuteTransfer : Allocation_ExecuteTransferResult
+    with
+      extraArgs : Metadata
+    controller (view this).allocation.settlement.executor, (view this).allocation.transferLeg.sender, (view this).allocation.transferLeg.receiver
+    do allocation_executeTransferImpl this self arg
+
+  -- | Abort the leg by mutual consent: the funds are unlocked back to the sender.
+  choice Allocation_Cancel : ()
+    with
+      extraArgs : Metadata
+    controller (view this).allocation.settlement.executor, (view this).allocation.transferLeg.sender, (view this).allocation.transferLeg.receiver
+    do allocation_cancelImpl this self arg
+
+  -- | Unilateral exit by the sender. Implementations MUST refuse before settleBefore.
+  choice Allocation_Withdraw : ()
+    with
+      extraArgs : Metadata
+    controller (view this).allocation.transferLeg.sender
+    do allocation_withdrawImpl this self arg

@@ -1,0 +1,64 @@
+%% Petahour Labs on Canton - borrow sequence (embedded in docs/04_sequences.md).
+%% Source: BUILD_SPEC b.9.6 (OpBorrow), b.9.9 (IntentFactory_Submit, PoolIntent_Fill), b.9.10 (PoolLedger_ApplyBatch), b.13 (authority).
+%% Error ids are the labs/* ids of BUILD_SPEC b.4. Amounts are the S6 borrower1 pins (T-S6, notebook N19).
+sequenceDiagram
+  autonumber
+  actor BOR as borrower1 (GPU host, own validator)
+  participant API as Labs registry API
+  participant FAC as IntentFactory (sig labs-ops)
+  participant INT as PoolIntent (sig borrower1 and labs-ops)
+  participant BAT as labs-batcher (off-ledger loop on P-L)
+  participant DEL as BatcherDelegation (sig labs-ops)
+  participant LED as PoolLedger (sig labs-ops, single writer)
+  participant LOG as Labs.Pool.Logic (pure step)
+  participant ORA as TcpiFeed and OracleConfig (fetched only)
+  participant POS as LoanPosition (sig labs-ops and borrower1)
+  participant CASH as UsdcxRules (CashRegistry, sig usdcx-admin)
+  participant TRE as TreasuryLedger (sig labs-ops)
+
+  Note over BOR,TRE: Preconditions: LabsMember credential for borrower1, a LoanPosition with pledged receipts (OpPostCollateral),<br/>a UsdcxPreapproval with receiver borrower1 and provider labs-ops. S6 pins: limit 1,918.05, borrow 1,879.69 (98%), fee 9.40
+  BOR->>API: request explicit disclosures (IntentFactory, PoolConfig, UsdcxRules)
+  API-->>BOR: created-event blobs and the pool synchronizer id (GS)
+  BOR->>FAC: IntentFactory_Submit(requester, intentId, OpBorrow positionId assets 1879.69 maxFee, credentialCid, requestedAt, deadline)
+  Note right of FAC: actAs borrower1 with the disclosed factory.<br/>Authority: borrower1 (controller) plus labs-ops (factory signatory)
+  alt a factory check fails (the command is rejected, nothing is created)
+    FAC-->>BOR: labs/IntentsPaused, labs/RequestedAtSkew, labs/BadDeadline, labs/ZeroAmount, labs/OffGrid or labs/NotEligible
+  else every check passes
+    FAC->>INT: create PoolIntent(op OpBorrow, eligibleUntil = kycExpiry, requestedAt, deadline)
+    FAC-->>BOR: ContractId PoolIntent
+  end
+
+  BAT->>BAT: read intents via readAs labs-ops, sort by (opClass, requestedAt, intentId), quota 5 per requester, adaptive K 50 to 100
+  BAT->>DEL: Batch_Apply(ledgerCid, BatchArgs batchTime = floor(now), expectedSeq, mode, items), commandId = sha256(poolId, batchSeq)
+  DEL->>DEL: active else labs/DelegationInactive, ledger poolId matches else labs/PoolMismatch
+  DEL->>LED: PoolLedger_ApplyBatch(args), authority chained from the delegation signatory labs-ops
+  LED->>LED: fetch PoolConfig, batchTime whole seconds and near ledger time (labs/LedgerTimeSkew), batchTime at or after lastBatchAt (labs/TimeRegression)
+  LED->>LED: expectedSeq equals batchSeq (labs/SeqMismatch), items at most maxItems (labs/BatchTooLarge), keys non-decreasing (labs/BatchOrderViolation)
+  LED->>ORA: fetchQuote(feedCid, OracleConfig, batchTime)
+  ORA-->>LED: Right Quote(price36 = answerAtoms x 8400 x 1e12) or Left labs/KeysetMismatch, labs/BadPrice, labs/StalePrice
+  LED->>INT: fetch intent (pool and ops match, deadline at or after batchTime else soft labs/IntentExpired)
+  LED->>POS: fetch LoanPosition (cached for the whole batch)
+  LED->>LOG: step(ctx, state, position, OpBorrow)
+  Note over LOG: eligibleAt(batchTime) and not frozen, else NotEligible<br/>assets == 0 gives ZeroAmount<br/>accrue: interest = mulDivFloor(tBA, aprWad x dt, WAD x YEAR)<br/>sh = mulDivCeil(a, tBS + 1e6, tBA + 1), tBA > tSA gives InsufficientLiquidity<br/>quote Left r gives r, debtOf > maxBorrow gives InsufficientCollateral<br/>fee = floorDiv(min(growth, a) x 50, 10000), growth above feePaidUpTo only<br/>fee > maxFee gives SlippageExceeded
+  alt step returns Left rejection
+    alt Strict batch
+      LED-->>BAT: the whole transaction aborts with failWithStatus (the batcher bisects and quarantines)
+    else Lenient batch
+      LED->>INT: PoolIntent_Reject(rejection, batchRef), the rejection is recorded in the outcomes
+    end
+  else step returns Right (state, position, FillPlan)
+    LED->>LED: hard invariants: atoms >= 0 (labs/NegativeState), senior + firstLoss == pool (labs/TrancheSumMismatch), marketCash >= tSA - tBA (labs/ReserveMismatch)
+    LED->>INT: PoolIntent_Fill(plan, batchRef), controller labs-ops, body has borrower1 and labs-ops authority
+    INT-->>LED: FillOutcome(assetsOut 1879.69, fee 9.40)
+    LED->>CASH: CashRegistry_TransferPreapproved(sender labs-ops, receiver borrower1, 1870.29, inputs poolCashCids, borrower1 preapproval)
+    CASH->>BOR: UsdcxPreapproval_Receive creates UsdcxHolding(usdcx-admin, borrower1, 1870.29)
+    CASH-->>LED: change holding for labs-ops (pool cash)
+    LED->>CASH: CashRegistry_TransferPreapproved(sender labs-ops, receiver labs-ops, 9.40, cfg.opsPreapprovalCid)
+    CASH-->>LED: fee holding joins the treasury cash cids
+  end
+  LED->>POS: LoanPosition_Apply(next), once per batch: borrowShares, feePaidUpTo, version + 1
+  LED->>TRE: TreasuryLedger_Replace(cash + 9.40), only because the item touched treasury cash
+  LED->>LED: reserve check: pool holdings == idle + marketCash, treasury holdings == treasury cash, else labs/ReserveMismatch. Merge above 4 cids
+  LED->>LED: create successor PoolLedger(batchSeq + 1, lastBatchAt = batchTime)
+  LED-->>BAT: BatchResult(ledgerCid, treasuryCid, newSeq, outcomes)
+  Note over BAT,TRE: Confirmation: P-L, P-T and P-A re-execute their views and labs-ops needs 2 of 3 approvals.<br/>borrower1's validator confirms for borrower1, the USDCx admin's validator for usdcx-admin

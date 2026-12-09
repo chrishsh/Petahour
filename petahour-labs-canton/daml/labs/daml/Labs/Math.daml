@@ -1,0 +1,274 @@
+-- | The exact atom kernel (BUILD_SPEC b.4, `Labs.Math`). Python twin: `atoms.py` (E2).
+--
+-- Why a kernel? Solidity computes on 256-bit unsigned integers and rounds every division
+-- down (OpenZeppelin `Math.mulDiv` rounds explicitly up or down). Daml has two number
+-- types: `Int` (signed 64-bit: far too small for 1e18-scaled values multiplied together)
+-- and `Numeric n` (at most 38 digits, rounding half-even). To match the EVM PoC to the
+-- last unit, every quantity is converted to an integer number of *atoms* held in
+-- `Numeric 0`, and all arithmetic goes through the functions below:
+--
+--   * Numeric 0 holds integers up to 10^38 - 1 (`maxAtom`). Addition and multiplication of
+--     integers are exact as long as the result fits; otherwise the engine aborts with an
+--     ArithmeticError. The kernel checks the bound first and raises a precise
+--     `labs/MathOverflow` / `labs/MathDomain` instead.
+--   * Numeric division rounds HALF-EVEN (5 / 2 = 2, 7 / 2 = 4), never floor. `floorDiv`
+--     corrects the quotient with the remainder, so the result is the exact floor that
+--     Solidity's `/` gives (and `ceilDiv` the exact ceiling).
+--   * `mulDivFloor a b c` = floor(a * b / c) and `mulDivCeil` = ceil(a * b / c), exactly,
+--     even when a * b does not fit in 38 digits (the "wide path"): the operands are split
+--     into base-10^9 limbs, multiplied schoolbook-style, and divided by long division.
+--
+-- Error rules (identical in `atoms.py`):
+--   * `labs/MathDomain`: a negative operand, a zero or negative divisor, an exponent
+--     outside 0..37, or a divisor c >= 10^29 on the wide path (long division needs
+--     r * 10^9 + limb < 10^38 with r < c);
+--   * `labs/MathOverflow`: a result above 10^38 - 1.
+module Labs.Math
+  ( Atom
+  , maxAtom
+  , limbBase
+  , wideDivisorBound
+  , pow10
+  , floorDiv
+  , ceilDiv
+  , modA
+  , mulDivFloor
+  , mulDivCeil
+  , Rounding(..)
+  , mulDiv
+  , mulDivReduced
+  , mulDivReducedFloor
+  , mulDivReducedCeil
+  , min'
+  , max'
+  , subFloor0
+  , addA
+  , subA
+  , mulA
+  , intToAtom
+  , atomToInt
+  , fitsFastPath
+  , toLimbs
+  , fromLimbs
+  , mulLimbs
+  , divLimbs
+  ) where
+
+import DA.List ((!!))
+import Labs.Errors
+
+-- | An integer number of atoms. Only whole values are ever stored in an `Atom`.
+type Atom = Numeric 0
+
+-- | 10^38 - 1, the largest value a Numeric 0 can hold.
+maxAtom : Atom
+maxAtom = 99999999999999999999999999999999999999.0
+
+-- | Limb base of the wide path: 10^9 (so a limb product is < 10^18).
+limbBase : Atom
+limbBase = 1000000000.0
+
+-- | Divisors must be below 10^29 on the wide path.
+wideDivisorBound : Atom
+wideDivisorBound = 100000000000000000000000000000.0
+
+-- | Powers of ten 10^0 .. 10^37 as atoms.
+pow10Table : [Atom]
+pow10Table = map (\k -> foldl (\acc _ -> acc * 10.0) 1.0 [1 .. k]) [0 .. 37]
+
+-- | 10^n for n in 0..37 (table lookup), else `labs/MathDomain`.
+pow10 : Int -> Atom
+pow10 n =
+  if n < 0 || n > 37 then mathDomain [("op", "pow10"), ("n", show n)]
+  else pow10Table !! n
+
+mathDomain : [(Text, Text)] -> a
+mathDomain meta = labsFail "MathDomain" invalidArgument meta
+
+mathOverflow : [(Text, Text)] -> a
+mathOverflow meta = labsFail "MathOverflow" invalidArgument meta
+
+-- | floor(a / c) for a >= 0 and c > 0 (else `labs/MathDomain`).
+--
+-- The built-in `/` rounds half-even, so its quotient q is either floor(a / c) or one more.
+-- The spec's test "if q * c > a then q - 1" is evaluated in the overflow-safe form
+-- "a - (q - 1) * c >= c" (q * c may exceed 10^38 - 1 when a is close to the maximum,
+-- (q - 1) * c never does). q == 0 means a / c <= 0.5, so the floor is 0.
+floorDiv : Atom -> Atom -> Atom
+floorDiv a c =
+  if a < 0.0 || c <= 0.0 then mathDomain [("op", "floorDiv"), ("a", show a), ("c", show c)]
+  else
+    let q = a / c
+    in if q == 0.0 then 0.0
+       else if a - (q - 1.0) * c >= c then q else q - 1.0
+
+-- | ceil(a / c) for a >= 0 and c > 0: floorDiv plus one when there is a remainder.
+ceilDiv : Atom -> Atom -> Atom
+ceilDiv a c =
+  let q = floorDiv a c
+  in if q * c < a then q + 1.0 else q
+
+-- | a mod c (the remainder of `floorDiv`).
+modA : Atom -> Atom -> Atom
+modA a c = a - floorDiv a c * c
+
+-- | Rounding direction of `mulDiv`. BUILD_SPEC 0.7: floor whenever a user is credited,
+-- ceil whenever a user is debited.
+data Rounding = RoundDown | RoundUp
+  deriving (Eq, Show)
+
+-- | floor(a * b / c), exact. Preconditions a >= 0, b >= 0, c > 0 (else MathDomain).
+mulDivFloor : Atom -> Atom -> Atom -> Atom
+mulDivFloor = mulDiv RoundDown
+
+-- | ceil(a * b / c), exact. Same preconditions.
+mulDivCeil : Atom -> Atom -> Atom -> Atom
+mulDivCeil = mulDiv RoundUp
+
+-- | True when a * b fits in 38 digits, so the product can be formed directly.
+fitsFastPath : Atom -> Atom -> Bool
+fitsFastPath a b = b == 0.0 || a <= floorDiv maxAtom b
+
+-- | `mulDiv r a b c`: the exact quotient a * b / c rounded in direction r.
+--   * fast path (b == 0 or a <= floor(maxAtom / b)): one product, one corrected division;
+--   * wide path: base-10^9 limbs; requires c < 10^29; the quotient must fit in 38 digits.
+mulDiv : Rounding -> Atom -> Atom -> Atom -> Atom
+mulDiv r a b c =
+  if a < 0.0 || b < 0.0 || c <= 0.0 then
+    mathDomain [("op", "mulDiv"), ("a", show a), ("b", show b), ("c", show c)]
+  else if fitsFastPath a b then
+    let p = a * b
+    in if r == RoundUp then ceilDiv p c else floorDiv p c
+  else if c >= wideDivisorBound then
+    mathDomain [("op", "mulDiv"), ("path", "wide"), ("c", show c)]
+  else
+    let (qLimbs, rem) = divLimbs (mulLimbs (toLimbs a) (toLimbs b)) c
+    in case fromLimbs qLimbs of
+         None -> mathOverflow [("op", "mulDiv"), ("a", show a), ("b", show b), ("c", show c)]
+         Some q ->
+           if r == RoundUp && rem > 0.0 then
+             (if q >= maxAtom then mathOverflow [("op", "mulDivCeil"), ("a", show a), ("b", show b), ("c", show c)]
+              else q + 1.0)
+           else q
+
+-- | `mulDiv` after cancelling the power of ten common to b and c. EXACT: a*b/c and
+-- a*(b/10^k)/(c/10^k) are the same rational number, so floor and ceil are unchanged.
+--
+-- Why it exists (deviation D-1, shared with the Python twin `atoms.mul_div_reduced`):
+-- the pool divides by ORACLE_SCALE = 10^36 (Morpho's price scale). With 1,000 GPU-hours
+-- (10^21 atoms) times price36 = 3.0912e24 the product needs the wide path, whose divisor
+-- must stay below 10^29 (so that r * 10^9 + limb fits in 38 digits). Because price36 =
+-- answerAtoms * haircutBps * 10^12 always carries at least 10^12, cancelling the common
+-- tens brings the divisor down to <= 10^24 without changing the result. Solidity needs no
+-- such trick because OpenZeppelin's mulDiv works on a 512-bit intermediate.
+mulDivReduced : Rounding -> Atom -> Atom -> Atom -> Atom
+mulDivReduced r a b c =
+  let (b', c') = cancelTens b c in mulDiv r a b' c'
+
+-- | Strip the factors of ten common to two positive atoms (Daml only allows recursion at
+-- the top level, hence a separate function). Non-positive inputs are returned unchanged
+-- so that `mulDiv` reports them as MathDomain.
+cancelTens : Atom -> Atom -> (Atom, Atom)
+cancelTens x y
+  | x > 0.0 && y > 0.0 && modA x 10.0 == 0.0 && modA y 10.0 == 0.0 =
+      cancelTens (floorDiv x 10.0) (floorDiv y 10.0)
+  | otherwise = (x, y)
+
+-- | floor(a * b / c) via `mulDivReduced` (use for divisions by ORACLE_SCALE).
+mulDivReducedFloor : Atom -> Atom -> Atom -> Atom
+mulDivReducedFloor = mulDivReduced RoundDown
+
+-- | ceil(a * b / c) via `mulDivReduced`.
+mulDivReducedCeil : Atom -> Atom -> Atom -> Atom
+mulDivReducedCeil = mulDivReduced RoundUp
+
+-- | Little-endian base-10^9 digits of a >= 0 (`toLimbs 0 == [0]`). At most 5 limbs.
+toLimbs : Atom -> [Atom]
+toLimbs a =
+  if a < limbBase then [a]
+  else
+    let q = floorDiv a limbBase
+    in (a - q * limbBase) :: toLimbs q
+
+-- | Rebuild an atom from little-endian limbs; `None` if it exceeds 10^38 - 1.
+-- Horner's rule from the most significant limb, with the bound checked BEFORE each
+-- multiplication so the engine never overflows.
+fromLimbs : [Atom] -> Optional Atom
+fromLimbs limbs = foldl step (Some 0.0) (reverse limbs)
+  where
+    step None _ = None
+    step (Some acc) limb =
+      if acc > floorDiv (maxAtom - limb) limbBase then None
+      else Some (acc * limbBase + limb)
+
+-- | Schoolbook product of two little-endian limb lists, carries propagated.
+-- Every partial product is < 10^18 and every column sum (at most 5 terms plus a carry)
+-- is < 10^20, far below the 38-digit limit.
+mulLimbs : [Atom] -> [Atom] -> [Atom]
+mulLimbs xs ys =
+  let m = length xs
+      n = length ys
+      column k = sum (map (\i -> (xs !! i) * (ys !! (k - i)))
+                          (filter (\i -> k - i >= 0 && k - i < n) [0 .. m - 1]))
+  in carryLimbs 0.0 (map column [0 .. m + n - 2])
+
+-- | Propagate carries through little-endian column sums (base 10^9). Top-level because
+-- Daml-LF only allows recursion in top-level definitions.
+carryLimbs : Atom -> [Atom] -> [Atom]
+carryLimbs c [] = if c == 0.0 then [] else toLimbs c
+carryLimbs c (col :: rest) =
+  let t = col + c
+      q = floorDiv t limbBase
+  in (t - q * limbBase) :: carryLimbs q rest
+
+-- | Long division of a little-endian limb number by c (0 < c < 10^29), most significant
+-- limb first. Invariant: the running remainder r < c, so r * 10^9 + limb < 10^38 always
+-- fits, and every quotient limb is < 10^9. Returns (little-endian quotient, remainder).
+divLimbs : [Atom] -> Atom -> ([Atom], Atom)
+divLimbs limbs c = foldl step ([], 0.0) (reverse limbs)
+  where
+    step (qs, r) limb =
+      let cur = r * limbBase + limb
+          q = floorDiv cur c
+      in (q :: qs, cur - q * c)
+
+-- | Smaller of two atoms.
+min' : Atom -> Atom -> Atom
+min' a b = if a <= b then a else b
+
+-- | Larger of two atoms.
+max' : Atom -> Atom -> Atom
+max' a b = if a >= b then a else b
+
+-- | max 0 (a - b): Solidity's saturating subtraction used for marks and dues.
+subFloor0 : Atom -> Atom -> Atom
+subFloor0 a b = if a > b then a - b else 0.0
+
+-- | a + b with an explicit `labs/MathOverflow` above 10^38 - 1.
+addA : Atom -> Atom -> Atom
+addA a b =
+  if b > 0.0 && a > maxAtom - b then mathOverflow [("op", "add"), ("a", show a), ("b", show b)]
+  else a + b
+
+-- | a - b for a >= b; `labs/NegativeState` otherwise (state must never go negative).
+subA : Atom -> Atom -> Atom
+subA a b =
+  if b > a then labsFail "NegativeState" failedPrecondition [("op", "sub"), ("a", show a), ("b", show b)]
+  else a - b
+
+-- | a * b for a, b >= 0 with `labs/MathOverflow` instead of an engine error.
+mulA : Atom -> Atom -> Atom
+mulA a b =
+  if a < 0.0 || b < 0.0 then mathDomain [("op", "mul"), ("a", show a), ("b", show b)]
+  else if fitsFastPath a b then a * b
+  else mathOverflow [("op", "mul"), ("a", show a), ("b", show b)]
+
+-- | An `Int` as atoms (exact).
+intToAtom : Int -> Atom
+intToAtom = intToNumeric
+
+-- | Atoms as an `Int`; `labs/MathOverflow` outside the signed 64-bit range.
+atomToInt : Atom -> Int
+atomToInt a =
+  if a > 9223372036854775807.0 || a < -9223372036854775808.0 then mathOverflow [("op", "atomToInt"), ("a", show a)]
+  else truncate a

@@ -1,0 +1,26 @@
+{
+  "title": "EVM baseline: average gas per Labs operation in the Solidity S6 run (local Anvil)",
+  "source": "petahour-poc e2e run of 2026-11-07 (docs/sample-output/e2e_report.json, gas section); transcribed in the research findings (port spec, 'EVM baseline')",
+  "as_of": "2026-11-07",
+  "units": "gas (execution only; L2 fees also carry an L1 data component that is not included)",
+  "note": "Demo comparison only. Gas price and ETH/USD below are illustrative parameters for the notebook, not quotes.",
+  "parameters": {"gas_price_gwei": 0.01, "eth_usd": 3000.0},
+  "operations": {
+    "labs enroll":                   {"gas": 71442,  "count": 5, "canton_action": "onboard"},
+    "publish TCPI":                  {"gas": 151824, "count": 3, "canton_action": "publish_tcpi"},
+    "mint warehouse receipt":        {"gas": 228123, "count": 2, "canton_action": "mint_receipt"},
+    "wrap receipt":                  {"gas": 130238, "count": 2, "canton_action": null,
+                                      "canton_note": "no wrapper on Canton: receipts are pledged directly"},
+    "post collateral":               {"gas": 76400,  "count": 2, "canton_action": "post_collateral"},
+    "vault deposit":                 {"gas": 178661, "count": 2, "canton_action": "deposit_senior"},
+    "Labs co-invests in first-loss": {"gas": 192176, "count": 1, "canton_action": "treasury_co_invest"},
+    "allocate to market":            {"gas": 148851, "count": 1, "canton_action": "allocate"},
+    "borrow":                        {"gas": 204428, "count": 2, "canton_action": "borrow"},
+    "settle the waterfall":          {"gas": 110484, "count": 3, "canton_action": "settle"},
+    "collect data licence":          {"gas": 73262,  "count": 1, "canton_action": "pay_licence"},
+    "repay":                         {"gas": 74866,  "count": 1, "canton_action": "repay"},
+    "liquidate":                     {"gas": 160458, "count": 1, "canton_action": "bot_liquidate"}
+  },
+  "lifecycle": ["mint warehouse receipt", "wrap receipt", "post collateral", "borrow", "repay"],
+  "lifecycle_gas": 714055
+}

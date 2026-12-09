@@ -1,0 +1,33 @@
+%% Petahour Labs on Canton - reassignment between synchronizers (embedded in docs/04_sequences.md).
+%% Source: ADR 7.5 and correction C6, design LIVE_SANDBOX_FACTS (Tier B), BUILD_SPEC d.3 reassign, d.4 sim/reassign.py (Tier A), notebook N41 to N43.
+sequenceDiagram
+  autonumber
+  participant CL as Python client (JsonLedgerClient.reassign)
+  participant P1 as sandbox participant (JSON 7575, sync-1 and sync-2)
+  participant S1 as synchronizer-1 (Labs dedicated stand-in)
+  participant S2 as synchronizer-2 (Global Synchronizer stand-in)
+  participant P3 as sidebox participant (JSON 8864, sync-2 only)
+  actor RED as redemption party (hosted on sidebox)
+
+  Note over CL,RED: Rule R1: a pool's value-bearing contracts never span two synchronizers. Only non-pooled artefacts move.<br/>USDCx lives on the GS, so every DvP with USDCx runs there
+  CL->>P1: POST /v2/commands/submit-and-wait-for-reassignment with UnassignCommand(contractId, source sync-1, target sync-2)
+  P1->>S1: unassignment request. Every stakeholder must be hosted on a participant connected to both synchronizers
+  S1-->>P1: unassignment committed by the signatories' participants
+  P1-->>CL: JsUnassignedEvent(reassignmentId)
+  rect rgb(255, 235, 235)
+    Note over S1,S2: IN FLIGHT: the contract is inactive on both synchronizers. Using it fails with CONTRACT_NOT_FOUND.<br/>Unassign and assign are two transactions: there is no atomicity across synchronizers
+  end
+  CL->>P1: POST the same endpoint with AssignCommand(reassignmentId, source sync-1, target sync-2)
+  P1->>S2: assignment request
+  S2-->>P1: assigned, reassignment counter 1
+  P1-->>CL: JsAssignmentEvent. Unassign plus assign measured at 0.71 s on the local sandbox
+  CL->>P1: submit the transfer to the redemption party with synchronizerId = synchronizer-2
+  P1->>S2: the transaction runs on exactly one synchronizer, here the GS stand-in
+  S2->>P3: views for the stakeholders hosted on sidebox
+  P3-->>RED: the holding is now visible to the redemption party
+  alt a stakeholder is not hosted on the target synchronizer
+    P1-->>CL: REASSIGNMENT_NOT_POSSIBLE (simulator) or a command rejection (sandbox)
+  else the assign is never submitted (stall)
+    Note over P1,P3: any stakeholder may submit the assign later. Runbook repair procedure for SC-23
+  end
+  Note over CL,RED: A disclosed contract carries a prescriptive synchronizer id. A mismatch gives DISCLOSED_CONTRACTS_SYNCHRONIZER_ID_MISMATCH:<br/>the client refreshes the disclosures and pins synchronizerId to the pool's synchronizer

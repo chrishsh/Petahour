@@ -1,0 +1,542 @@
+@startuml class_labs
+' Petahour Labs on Canton - Daml template model (docs/03_uml.md). Source of truth: BUILD_SPEC section (b).
+' Notation
+'   <<template>>            a Daml template (a contract type on the ledger)
+'   <<sig: a, b>>           signatories: their authority is needed to create or archive the contract
+'   <<obs: c>>              observers: they see the contract but cannot act on it by default
+'   field lines             key fields (the ADR rejects Daml contract keys: allocator contracts are used instead)
+'   method lines            Daml choices "Name(args) : Result [controller ...]"; "nc" = nonconsuming
+'   ..|>                    "implements" an interface (CIP-56-shaped shim)
+'   -->                     the choice creates or exercises the target;   ..>  fetch / read only
+'   o--                     holds contract ids of the target
+set namespaceSeparator none
+hide empty members
+skinparam shadowing false
+skinparam classAttributeIconSize 0
+skinparam packageStyle rectangle
+skinparam class {
+  BackgroundColor<<data>> #F5F5F5
+  BackgroundColor<<pure>> #EEF6FF
+}
+title Petahour Labs on Canton - Daml templates, choices, interfaces and package boundaries
+
+package "petahour-labs-iface (CIP-56-shaped shim; the only cash dependency of labs-core)" as PIFACE {
+  interface Holding <<interface>> {
+    viewtype HoldingView
+    owner : Party
+    instrumentId : InstrumentId
+    amount : Decimal
+    lock : Optional Lock
+  }
+  interface Allocation <<interface>> {
+    viewtype AllocationView
+    allocation : AllocationSpecification
+    holdingCids : [ContractId Holding]
+    Allocation_ExecuteTransfer(extraArgs) : Allocation_ExecuteTransferResult [executor, sender, receiver]
+    Allocation_Cancel(extraArgs) : () [executor, sender, receiver]
+    Allocation_Withdraw(extraArgs) : () [sender; refused before settleBefore]
+  }
+  interface CashRegistry <<interface>> {
+    viewtype CashRegistryView
+    admin : Party
+    instrumentId : InstrumentId
+    nc CashRegistry_TransferPreapproved(sender, receiver, amount, inputs, preapprovalCid, reference) : CashTransferResult [sender]
+  }
+  interface AnyPreapproval <<interface>> {
+    viewtype PreapprovalView
+    admin : Party
+    receiver : Party
+    providers : [Party]
+  }
+  class IfaceTypes <<data>> {
+    InstrumentId(admin, id)
+    Lock(holders, expiresAt, expiresAfter, context)
+    TransferLeg(sender, receiver, amount, instrumentId, meta)
+    SettlementInfo(executor, settlementRef, requestedAt, allocateBefore, settleBefore, meta)
+    AllocationSpecification(settlement, transferLegId, transferLeg)
+  }
+}
+
+package "petahour-core-stub (Petahour core; Labs only reads)" as PCORE {
+  class PetahourCrypto <<pure>> {
+    Keyset(keysetId, keys, threshold)
+    keysetHash(keyset) : HexText
+    quorumOk(msgHex, sigs, keyset) : Bool
+    quorumOkKeccak(msgHex, sigs, keyset) : Bool
+    microsSinceEpoch(t) : Int
+  }
+  class TcpiRound <<template>> <<sig: publisher>> <<obs: readers>> {
+    keyset : Keyset
+    universeId, indexId : Text
+    roundId, day : Int
+    asOf : Time
+    answer : Numeric 8
+    volumeGpuHours : Int
+    methodologyHash, inputsHash : Text
+    emergency : Bool
+    sigs : [(Int, Text)]
+    ensure answer > 0, day > 0, quorumOk(tcpiMessage)
+  }
+  class TcpiFeed <<template>> <<sig: publisher>> <<obs: readers>> {
+    indexId, universeId : Text
+    keyset : Keyset
+    maxDeviationBps : Int = 2500
+    latest : Optional TcpiLatest
+    TcpiFeed_Publish(day, asOf, answer, volumeGpuHours, methodologyHash, inputsHash, emergency, sigs) : (TcpiFeed, TcpiRound) [publisher]
+  }
+  class ComputePassport <<template>> <<sig: registry>> <<obs: readers, host>> {
+    passportId : Text
+    host : Party
+    sku : Text
+    gpuCount : Int
+    suspended : Bool
+    teeKeyHex : Text
+    Passport_SetSuspended(flag) : ContractId ComputePassport [registry]
+  }
+  class AttestationState <<template>> <<sig: registry>> <<obs: readers>> {
+    passportId : Text
+    lastIssuedAt : Optional Time
+    keyset : Keyset
+    Attestation_Record(measurementHash, eatHash, nonce, issuedAt, validUntil, sigs) : (AttestationState, PodAttestation) [registry]
+  }
+  class PodAttestation <<template>> <<sig: registry>> <<obs: readers>> {
+    passportId : Text
+    measurementHash, eatHash, nonce : Text
+    issuedAt, validUntil : Time
+    sigs : [(Int, Text)]
+    ensure quorumOk(attestationMessage)
+  }
+}
+
+package "petahour-labs-mockcash (PoC stand-in for USDCx)" as PCASH {
+  class UsdcxRules <<template>> <<sig: admin>> <<obs: readers>> {
+    instrumentId : InstrumentId = USDCx
+    nc UsdcxRules_Mint(owner, amount) : ContractId UsdcxHolding [admin]
+    nc UsdcxRules_Allocate(sender, inputs, spec) : ContractId UsdcxAllocation [sender]
+    nc UsdcxRules_RequestPreapproval(receiver, providers) : ContractId UsdcxPreapproval [receiver]
+    nc UsdcxRules_LockForBid(owner, inputs, amount, lockHolder, expiresAt) : ContractId UsdcxHolding [owner]
+    nc UsdcxRules_SpendLocked(owner, lockHolder, lockedCid, amount, receiver, preapprovalCid) : (UsdcxHolding, Optional UsdcxHolding) [owner, lockHolder]
+  }
+  class UsdcxHolding <<template>> <<sig: admin, owner>> {
+    amount : Decimal (6-dp grid)
+    lock : Optional Lock
+    UsdcxHolding_Split(...) [owner]
+    UsdcxHolding_Merge(...) [owner]
+  }
+  class UsdcxAllocation <<template>> <<sig: admin, spec.transferLeg.sender>> <<obs: executor, receiver>> {
+    spec : AllocationSpecification
+    lockedCid : ContractId UsdcxHolding
+  }
+  class UsdcxPreapproval <<template>> <<sig: admin, receiver>> <<obs: providers>> {
+    providers : [Party]
+    nc UsdcxPreapproval_Receive(amount, reference) : ContractId UsdcxHolding [admin]
+  }
+}
+
+package "petahour-labs-core (Petahour Labs; every registry contract is signed by labs-ops)" as PLABS {
+
+  package "Labs.Types, Errors, Math, Units, Time, Crypto (pure)" as LPURE {
+    class LabsKernel <<pure>> {
+      Mode = Parity | Hardened
+      PoolId(sku, bucket)
+      OpClass = Cure < Liquidation < Deposit < Release < Borrow < Redeem < Housekeeping
+      labsFail(errorId, category, meta) : failWithStatus
+      mulDivFloor(a, b, c), mulDivCeil(a, b, c) : Numeric 0 (wide path at 10^38)
+      usdToAtoms, atomsToUsd, sharesToAtoms, hoursToAtoms
+      requireLedgerTimeNear(t), assertWholeSeconds(t)
+    }
+  }
+
+  package "Labs.Governance" as LGOV {
+    class OpsRules <<template>> <<sig: ops>> <<obs: members>> {
+      members : [Party] = m-labs, m-trustee, m-admin
+      threshold : Int = 2
+      nc OpsRules_Propose(proposer, action, expiresAt) : ContractId OpsVote [proposer]
+      nc OpsRules_Execute(executor, voteCid) : OpsResult [executor]
+    }
+    class OpsVote <<template>> <<sig: ops>> <<obs: members>> {
+      action : OpsAction
+      proposer : Party
+      approvals : [Party]
+      expiresAt : Time
+      OpsVote_Approve(approver) : ContractId OpsVote [approver]
+    }
+    class OpsAction <<data>> {
+      CreatePool | SetBatcherActive | RotateBatcher
+      SetIntentsPaused | SetOracleConfig | RegisterPassport
+      CreateIssuerDelegation | CreateMonitorDelegation | UpdatePoolOps
+    }
+    class BatcherDelegation <<template>> <<sig: ops>> <<obs: batcher>> {
+      batcher : Party
+      poolId : PoolId
+      active : Bool
+      nc Batch_Apply(ledgerCid, args) : BatchResult [batcher]
+    }
+    class MonitorDelegation <<template>> <<sig: ops>> <<obs: monitor>> {
+      monitor : Party
+      poolId : PoolId
+      liquidators : [Party]
+      nc Monitor_Flag(ledger, position, feed, flagTime) : ContractId LiquidationOpportunity [monitor]
+    }
+  }
+
+  package "Labs.Membership" as LMEM {
+    class ScreeningResult <<template>> <<sig: provider>> <<obs: compliance>> {
+      subject : Party
+      caseRef : Text (16 hex, no PII)
+      decision : Clear | Review | Deny
+      investorClass, country : Text
+      flags : [Text]
+    }
+    class LabsMember <<template>> <<sig: compliance>> <<obs: member, ops>> {
+      member : Party
+      tier : MemberTier
+      caseRef : Text
+      kycExpiry : Time
+      flags : [Text]
+    }
+    class FreezeList <<template>> <<sig: compliance>> <<obs: ops>> {
+      frozen : Set Party
+      version : Int
+    }
+    class ComplianceDelegation <<template>> <<sig: compliance>> <<obs: officer>> {
+      officer : Party
+      members : [Party]
+      threshold : Int = 2
+      nc Compliance_Issue(screeningCid, tier, kycExpiry) : ContractId LabsMember [officer]
+      nc Compliance_Renew(credentialCid, kycExpiry) : ContractId LabsMember [officer]
+      nc Compliance_Freeze(freezeCid, party) : ContractId FreezeList [officer]
+      nc Compliance_Unfreeze(freezeCid, party, approvals) : ContractId FreezeList [officer + 2 approvals]
+    }
+  }
+
+  package "Labs.Oracle" as LORA {
+    class OracleConfig <<template>> <<sig: ops>> {
+      indexId : Text
+      feedPublisher : Party
+      expectedKeysetHash : Text
+      haircutBps : Int = 8400
+      maxStaleness : RelTime = 2 days
+    }
+    class Quote <<data>> {
+      answer : Numeric 8
+      asOf : Time
+      pricePerHour : Decimal
+      price36 : Numeric 0
+    }
+  }
+
+  package "Labs.Receipts" as LRCP {
+    class PassportIndex <<template>> <<sig: ops>> {
+      registered : Set Text
+      PassportIndex_Register(passportId) : (PassportIndex, CapacityRegistry) [ops]
+    }
+    class CapacityRegistry <<template>> <<sig: ops>> {
+      passportId : Text
+      encumberedHours : Int (never released)
+      receiptsIssued : Int
+    }
+    class BailmentRecord <<template>> <<sig: custodian>> <<obs: readers>> {
+      passportId : Text
+      host : Party
+      gpuHours : Int
+      expiry : Time
+      bailmentHash : Text
+    }
+    class ReceiptMintRequest <<template>> <<sig: host>> <<obs: ops>> {
+      requestId, passportId, sku : Text
+      gpuHours : Int
+      expiry : Time
+      bailmentCid : ContractId BailmentRecord
+      MintRequest_Cancel() : () [host]
+      MintRequest_Fill(receiptId, custodian, bailmentHash) : ContractId WarehouseReceipt [ops]
+    }
+    class IssuerDelegation <<template>> <<sig: ops>> <<obs: issuer>> {
+      issuer : Party
+      active : Bool
+      mode : Mode
+      nc Issuer_ApproveMint(requestCid, capacityCid, passportCid, attestationCid, credentialCid, freezeCid, mintTime, receiptId) : ContractId WarehouseReceipt [issuer]
+    }
+    class WarehouseReceipt <<template>> <<sig: registry, owner>> <<obs: custodian>> {
+      receiptId, passportId, sku : Text
+      gpuHours : Numeric 18
+      expiry : Time
+      bailmentHash : Text
+      Receipt_OfferTransfer(newOwner) : ContractId ReceiptTransferOffer [owner]
+      Receipt_Split(hours) : (WarehouseReceipt, WarehouseReceipt) [owner]
+    }
+    class ReceiptTransferOffer <<template>> <<sig: receipt.registry, receipt.owner>> <<obs: newOwner>> {
+      receipt : WarehouseReceipt
+      newOwner : Party
+      ReceiptOffer_Accept(credentialCid, freezeCid) : ContractId WarehouseReceipt [newOwner]
+      ReceiptOffer_Withdraw() : () [receipt.owner]
+    }
+    class PledgedReceipt <<template>> <<sig: registry, owner>> <<obs: custodian>> {
+      poolId : PoolId
+      positionId, receiptId, passportId : Text
+      gpuHours : Numeric 18
+      expiry : Time
+      Pledged_Release(hours) : (PledgedLot, Optional PledgedReceipt) [registry]
+    }
+  }
+
+  package "Labs.Pool.Config, State, Logic, Batch" as LPOOLDATA {
+    class PoolConfig <<template>> <<sig: ops>> {
+      config : PoolConfigData (immutable, fetched only)
+    }
+    class PoolConfigData <<data>> {
+      poolId, mode, maturity, cashInstrument
+      lltvWad 0.625, aprWad 0.12, incentiveWad 1.126760563380281690
+      originationFeeBps 50, curatorFeeBps 1000, seniorYieldBps 800, licenceBps 10
+      curator, treasury, petahour : Party
+      escapeGrace 2 d, maxItems 100, maxPerRequester 5
+    }
+    class PoolStateData <<data>> {
+      MarketState(tSA, tSS, tBA, tBS, lastAccrual, loanSeconds, badDebtTotal, marketCash)
+      VaultState(idle, seniorSupply, curatorFeeShares, firstLossCapital, highWater, hurdleIndex, lastSettled, badDebtBooked, badDebtCovered, flSupply, flGeneration)
+      TreasuryState(cash, licencePaid)
+      PositionState(borrowShares, collateral, feePaidUpTo, lots)
+    }
+    class PoolLogic <<pure>> {
+      views: interest, debtOf, maxBorrow, healthy, hurdle, waterfall, licenceDue
+      mutators: accrue, settle, marketSupply, marketWithdraw, raiseCash
+      step(ctx, state, position, item) : Either Rejection (state, position, FillPlan)
+    }
+    class BatchTypes <<data>> {
+      BatchArgs(batchTime, expectedSeq, mode, items, treasuryCid, feedCid, freezeCid, ...)
+      BatchItem = ItemIntent | ItemBidFill | ItemHousekeeping
+      FillOutcome(assetsIn, assetsOut, refund, sharesMinted, fee, repaid, badDebt, ...)
+      BatchResult(ledgerCid, treasuryCid, newSeq, outcomes)
+    }
+  }
+
+  package "Labs.Pool.Ledger" as LLED {
+    class PoolLedger <<template>> <<sig: ops>> {
+      poolId : PoolId
+      configCid : ContractId PoolConfig
+      market : MarketState
+      vault : VaultState
+      poolCashCids : [ContractId Holding] (at most 4)
+      batchSeq : Int
+      lastBatchAt : Time
+      PoolLedger_ApplyBatch(args) : BatchResult [ops, only via Batch_Apply]
+      PoolLedger_Escape(args) : BatchResult [ops, only via PoolIntent_Escape]
+    }
+    class TreasuryLedger <<template>> <<sig: ops>> <<obs: treasury, petahour>> {
+      poolId : PoolId
+      state : TreasuryState
+      cashCids : [ContractId Holding]
+      TreasuryLedger_Replace(state', cashCids') : ContractId TreasuryLedger [ops]
+    }
+  }
+
+  package "Labs.Pool.Position, Holding" as LPOS {
+    class LoanPosition <<template>> <<sig: ops, borrower>> {
+      positionId : Text
+      borrowShares : Numeric 0
+      collateralHours : Numeric 18
+      feePaidUpTo : Numeric 0
+      pledgedCids : [ContractId PledgedReceipt]
+      version : Int
+      LoanPosition_Apply(next) : ContractId LoanPosition [ops]
+      LoanPosition_Close() : () [ops]
+    }
+    class TrancheHolding <<template>> <<sig: ops, owner>> {
+      poolId : PoolId
+      tranche : Senior | FirstLoss
+      shares : Numeric 12
+      generation : Int
+      Holding_Split(part) [owner]
+      Holding_Merge(others) [owner]
+      Holding_OfferTransfer(newOwner) [owner]
+      TrancheHolding_Burn() [ops, owner]
+      TrancheHolding_BurnStale(currentGeneration) [ops]
+    }
+    class HoldingTransferOffer <<template>> <<sig: holding.ops, holding.owner>> <<obs: newOwner>> {
+      holding : TrancheHolding
+      newOwner : Party
+      HoldingOffer_Accept(credentialCid, freezeCid) : ContractId TrancheHolding [newOwner]
+      HoldingOffer_Withdraw() : () [holding.owner]
+    }
+  }
+
+  package "Labs.Pool.Intent, Escape" as LINT {
+    class IntentFactory <<template>> <<sig: ops>> {
+      poolId : PoolId
+      configCid : ContractId PoolConfig
+      paused : Bool
+      maxTtl : RelTime
+      nc IntentFactory_Submit(requester, intentId, op, allocationCid, credentialCid, requestedAt, deadline) : ContractId PoolIntent [requester]
+    }
+    class PoolIntent <<template>> <<sig: requester, ops>> {
+      intentId : Text
+      op : IntentOp
+      allocationCid : Optional (ContractId Allocation)
+      eligibleUntil : Optional Time
+      requestedAt, deadline : Time
+      PoolIntent_Fill(plan, batchRef) : FillOutcome [ops]
+      PoolIntent_Reject(rejection, batchRef) : () [ops]
+      PoolIntent_Cancel() : () [requester]
+      nc PoolIntent_Escape(ledgerCid, args) : BatchResult [requester]
+    }
+    class IntentOp <<data>> {
+      OpSeniorDeposit | OpSeniorWithdraw | OpSeniorRedeem
+      OpFirstLossDeposit | OpFirstLossWithdraw | OpFirstLossRedeem
+      OpPostCollateral | OpWithdrawCollateral | OpBorrow | OpRepay | OpLiquidate
+      OpCuratorAllocate | OpCuratorDeallocate | OpCollectCuratorFees
+      OpPayLicence | OpSettle | OpClearWorthless
+      OpTreasuryCoInvest | OpTreasuryFund | OpTreasuryWithdraw
+      OpTreasuryRedeemFirstLoss | OpDonate
+    }
+  }
+
+  package "Labs.Pool.Snapshot" as LSNAP {
+    class LicenceLedger <<template>> <<sig: ops>> <<obs: petahour>> {
+      asOf : Time
+      loanSeconds, licenceAccrued, licencePaid, licenceDue : Numeric 0
+      Licence_Replace(next) : ContractId LicenceLedger [ops]
+    }
+    class CuratorFeeLedger <<template>> <<sig: ops>> <<obs: curator, treasury>> {
+      asOf : Time
+      curatorFeeShares, feeSharesValue, highWater : Numeric 0
+      Curator_Replace(next) : ContractId CuratorFeeLedger [ops]
+    }
+    class PoolSnapshot <<template>> <<sig: ops>> <<obs: readers>> {
+      asOf : Time
+      batchSeq : Int
+      pool, senior, firstLoss, seniorPriceWad, flPriceWad : Numeric 0
+      utilisationBps, badDebtTotal, badDebtCovered, hurdleIndex : Numeric 0
+      poolCash : Decimal
+      Snapshot_Replace(next) : ContractId PoolSnapshot [ops]
+    }
+  }
+
+  package "Labs.Reserve, Labs.Treasury" as LRES {
+    class ReserveAttestation <<template>> <<sig: attestor>> <<obs: ops>> {
+      asOf : Time
+      holdingsTotal, claimedTotal : Decimal
+      snapshotRefs : [Text]
+      matches : Bool
+    }
+  }
+
+  package "Labs.Liquidation" as LLIQ {
+    class LiquidationOpportunity <<template>> <<sig: ops>> <<obs: monitor, liquidators>> {
+      borrower : Party
+      positionId : Text
+      positionCid : ContractId LoanPosition
+      debt, maxBorrow : Numeric 0
+      collateralHours : Numeric 18
+      flaggedAt : Time
+      quoteRoundId : Int
+      Opportunity_Expire() : () [monitor]
+    }
+    class StandingBid <<template>> <<sig: liquidator>> <<obs: ops>> {
+      poolId : PoolId
+      lockedCid : ContractId Holding
+      maxRepayPerFill, maxPricePerHour : Decimal
+      expiresAt, createdAt : Time
+      receiptsTo : Party
+      StandingBid_Fill(plan, batchRef) : (Optional StandingBid, FillOutcome) [ops]
+      StandingBid_Cancel() : () [liquidator]
+    }
+  }
+}
+
+' ---- interface implementations (CIP-56-shaped)
+UsdcxHolding ..|> Holding
+UsdcxAllocation ..|> Allocation
+UsdcxRules ..|> CashRegistry
+UsdcxPreapproval ..|> AnyPreapproval
+WarehouseReceipt ..|> Holding
+TrancheHolding ..|> Holding
+
+' ---- core stub
+TcpiFeed --> TcpiRound : TcpiFeed_Publish creates
+AttestationState --> PodAttestation : Attestation_Record creates
+TcpiRound ..> PetahourCrypto : ensure quorumOk
+UsdcxRules --> UsdcxAllocation : Allocate
+UsdcxRules --> UsdcxPreapproval : RequestPreapproval
+
+' ---- governance (labs-ops never submits: it acts only through these choices)
+OpsRules --> OpsVote : Propose / Execute
+OpsVote ..> OpsAction
+OpsRules --> PoolConfig : CreatePool
+OpsRules --> PoolLedger : CreatePool
+OpsRules --> IntentFactory : CreatePool / SetIntentsPaused
+OpsRules --> BatcherDelegation : CreatePool / RotateBatcher
+OpsRules --> IssuerDelegation : CreateIssuerDelegation
+OpsRules --> MonitorDelegation : CreateMonitorDelegation
+OpsRules --> OracleConfig : SetOracleConfig
+OpsRules --> PassportIndex : RegisterPassport
+BatcherDelegation --> PoolLedger : Batch_Apply exercises PoolLedger_ApplyBatch
+MonitorDelegation --> LiquidationOpportunity : Monitor_Flag creates
+MonitorDelegation ..> PoolLedger : fetch
+MonitorDelegation ..> LoanPosition : fetch
+
+' ---- membership
+ComplianceDelegation --> LabsMember : Issue / Renew
+ComplianceDelegation --> FreezeList : Freeze / Unfreeze
+ComplianceDelegation --> ScreeningResult : Issue archives (single use)
+
+' ---- receipts
+PassportIndex --> CapacityRegistry : Register creates
+IssuerDelegation --> CapacityRegistry : encumber
+IssuerDelegation --> ReceiptMintRequest : MintRequest_Fill
+IssuerDelegation ..> ComputePassport : fetch
+IssuerDelegation ..> PodAttestation : fetch
+IssuerDelegation ..> LabsMember : fetch
+IssuerDelegation ..> FreezeList : fetch
+ReceiptMintRequest o-- BailmentRecord : bailmentCid
+ReceiptMintRequest --> WarehouseReceipt : Fill creates
+WarehouseReceipt --> ReceiptTransferOffer : OfferTransfer
+ReceiptTransferOffer --> WarehouseReceipt : Accept re-creates
+
+' ---- pool
+OracleConfig ..> TcpiFeed : reads latest round
+PoolLedger ..> PoolConfig : configCid (fetch)
+PoolLedger ..> OracleConfig : fetchQuote
+PoolLedger ..> TcpiFeed : fetchQuote
+PoolLedger ..> FreezeList : eligibility
+PoolLedger ..> PoolLogic : step (pure)
+PoolLedger ..> LabsKernel
+PoolLedger --> PoolIntent : Fill / Reject
+PoolLedger --> LoanPosition : Apply (once per batch)
+PoolLedger --> TreasuryLedger : Replace
+PoolLedger --> StandingBid : Fill (priority batch)
+PoolLedger --> LicenceLedger : at settle
+PoolLedger --> CuratorFeeLedger : at settle
+PoolLedger --> PoolSnapshot : at settle
+PoolLedger --> CashRegistry : TransferPreapproved payouts
+PoolLedger o-- Holding : poolCashCids
+TreasuryLedger o-- Holding : cashCids
+PoolLedger ..> PoolStateData
+PoolConfig ..> PoolConfigData
+PoolLedger ..> BatchTypes
+IntentFactory --> PoolIntent : Submit creates
+PoolIntent ..> IntentOp
+PoolIntent --> Allocation : execute / cancel
+PoolIntent --> TrancheHolding : mint / burn
+PoolIntent --> PledgedReceipt : post creates
+PoolIntent --> WarehouseReceipt : release creates
+PoolIntent --> PoolLedger : Escape exercises PoolLedger_Escape
+LoanPosition o-- PledgedReceipt : pledgedCids
+TrancheHolding --> HoldingTransferOffer : OfferTransfer
+LiquidationOpportunity o-- LoanPosition : positionCid
+StandingBid o-- Holding : lockedCid
+StandingBid ..> UsdcxRules : PoC SpendLocked
+ReserveAttestation ..> PoolSnapshot : snapshotRefs
+
+note bottom of PoolLedger
+  Single writer per pool: only Batch_Apply and the escape lanes archive it.
+  Hot state is about 1.5 KB of aggregates. Hard invariants after every item:
+  all atoms >= 0, senior + firstLoss = pool, marketCash >= tSA - tBA.
+end note
+
+note top of OpsRules
+  labs-ops is a decentralized party hosted on P-L, P-T and P-A with
+  confirmation threshold 2, so it cannot submit. Its power is exactly
+  the union of these delegation and vote choices.
+end note
+
+@enduml

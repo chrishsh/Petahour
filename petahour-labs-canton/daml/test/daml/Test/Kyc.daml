@@ -1,0 +1,209 @@
+-- | T-KYC (BUILD_SPEC c.2): mandatory KYC (fixes edge 12), security control SC-08.
+--
+-- Canton / Daml concepts exercised here:
+--   * Signatories as proof of origin: only the screening provider can sign a
+--     `ScreeningResult`, only labs-compliance a `LabsMember`. The policy (CLEAR only,
+--     institutional only, Taiwan only after legal review) lives in the one choice that turns
+--     a result into a credential (`Compliance_Issue`), and the result is consumed there.
+--   * Archive-and-replace: the single `FreezeList` is replaced on every freeze/unfreeze,
+--     so an old freeze-list id can never be used to dodge a freeze.
+--   * Multi-party authorization: an unfreeze lists the approving members as controllers,
+--     so the ledger itself verifies that they signed the command (PoC stand-in for a
+--     compliance vote).
+--   * Ledger-time eligibility: a receipt transfer has no explicit time, so the credential
+--     expiry is checked with `isLedgerTimeLE kycExpiry`.
+--   * Explicit disclosure: members do not observe the freeze list; compliance hands its
+--     created-event blob to the accepting party for the one command that needs it.
+--
+-- T-KYC-04 (freeze after intent submission -> the batch soft-rejects NotEligible at
+-- batchTime; added by the integration stage) runs on the pool: an accepted intent is only
+-- a request, and the batch re-reads the CURRENT freeze list when it applies it. Its
+-- non-batch analogue is `t_kyc_x1`; T-KYC-06 is exercised here on the receipt-transfer
+-- path.
+module Test.Kyc where
+
+import Daml.Script
+import DA.Foldable (forA_)
+import DA.Optional (isNone)
+import qualified DA.Set as Set
+import DA.Time (addRelTime, days)
+
+import Labs.Errors (labsId)
+import Labs.Membership
+import Labs.Pool.Intent (IntentOp(..))
+import Labs.Pool.Ledger (ItemOutcome(..))
+import Labs.Receipts
+import Labs.Types
+import Test.Setup
+
+-- | A receipt minted to host1 and offered to `to`. Returns the offer.
+offerTo : World -> Party -> Script (ContractId ReceiptTransferOffer)
+offerTo w to = do
+  r <- mintReceipt w w.host1 10 (30 * 86400)
+  submit w.host1 do exerciseCmd r Receipt_OfferTransfer with newOwner = to
+
+-- | T-KYC-01: decision Deny (sanctioned, CN) -> ScreeningNotClear.
+t_kyc_01_sanctionedDenied : Script ()
+t_kyc_01_sanctionedDenied = script do
+  w <- setupLabs ""
+  sc <- screen w w.sanctioned Deny "institutional" "CN" []
+  expectLabsErrorMeta "ScreeningNotClear" [("reason", "decision"), ("decision", "Deny")]
+    (tryIssueCredential w sc Participant credentialExpiry)
+  o <- credentialOf w w.sanctioned
+  assertEqual "no credential" None o
+
+-- | T-KYC-02: a retail investor (screened CLEAR) -> InstitutionalOnly.
+t_kyc_02_retailRejected : Script ()
+t_kyc_02_retailRejected = script do
+  w <- setupLabs ""
+  sc <- screen w w.retail Clear "retail" "US" []
+  expectLabsErrorMeta "InstitutionalOnly" [("investorClass", "retail")]
+    (tryIssueCredential w sc Participant credentialExpiry)
+
+-- | T-KYC-03: TW without the LEGAL-REVIEW flag -> ScreeningNotClear; with the flag the
+-- credential carries it.
+t_kyc_03_taiwanNeedsLegalReview : Script ()
+t_kyc_03_taiwanNeedsLegalReview = script do
+  w <- setupLabs ""
+  tw <- allocateParty "tw-supplier-new"
+  sc1 <- screen w tw Clear "institutional" "TW" []
+  expectLabsErrorMeta "ScreeningNotClear" [("reason", "twLegalReview"), ("country", "TW")]
+    (tryIssueCredential w sc1 Participant credentialExpiry)
+  sc2 <- screen w tw Clear "institutional" "TW" [twLegalReviewFlag]
+  cid <- issueCredential w sc2 Participant credentialExpiry
+  Some c <- queryContractId tw cid
+  assertEqual "flag copied" [twLegalReviewFlag] c.flags
+  assertEqual "member" tw c.member
+  assertEqual "case ref, no PII" (caseRefOf tw) c.caseRef
+
+-- | T-KYC-05: Unfreeze with 1 approval -> VoteThreshold; 2 distinct members -> ok.
+-- A duplicate or a non-member approval does not count.
+t_kyc_05_unfreezeNeedsTwoApprovals : Script ()
+t_kyc_05_unfreezeNeedsTwoApprovals = script do
+  w <- setupLabs ""
+  _ <- expectOk "freeze (officer alone)" (tryFreeze w w.borrower1)
+  (_, f1) <- currentFreeze w
+  assertTrue "frozen" (Set.member w.borrower1 f1.frozen)
+  expectLabsErrorMeta "VoteThreshold" [("approvals", "1"), ("threshold", "2")] (tryUnfreeze w w.borrower1 [w.mLabs])
+  expectLabsErrorMeta "VoteThreshold" [("approvals", "1")] (tryUnfreeze w w.borrower1 [w.mLabs, w.mLabs])
+  expectLabsErrorMeta "VoteThreshold" [("approvals", "1")] (tryUnfreeze w w.borrower1 [w.mLabs, w.outsider])
+  _ <- expectOk "unfreeze with 2 members" (tryUnfreeze w w.borrower1 [w.mLabs, w.mTrustee])
+  (_, f2) <- currentFreeze w
+  assertTrue "unfrozen" (not (Set.member w.borrower1 f2.frozen))
+  assertEqual "version bumped twice" (f1.version + 1) f2.version
+  -- unfreezing a party that is not frozen -> FrozenParty (frozen=false)
+  expectLabsErrorMeta "FrozenParty" [("frozen", "false")] (tryUnfreeze w w.borrower1 [w.mLabs, w.mTrustee])
+
+-- | T-KYC-06: an expired credential is not eligible; `Compliance_Renew` restores it.
+-- (Receipt-transfer path, ledger time; the batch path is added with the pool.)
+t_kyc_06_expiredCredentialNotEligible : Script ()
+t_kyc_06_expiredCredentialNotEligible = script do
+  w <- setupLabs ""
+  p <- allocateParty "short-kyc"
+  now <- getTime
+  sc <- screen w p Clear "institutional" "US" []
+  _ <- issueCredential w sc Participant (addRelTime now (days 1))
+  offer <- offerTo w p
+  -- one second after the expiry the accept is refused ...
+  advance (86400 + 1)
+  c1 <- credentialCidOf w p
+  expectLabsErrorMeta "NotEligible" [("who", partyToText p), ("reason", "kycExpired")]
+    (tryAcceptOffer w p offer c1 [])
+  -- ... a renewal (new version) restores eligibility
+  now2 <- getTime
+  _ <- expectOk "renew" (tryRenew w p (addRelTime now2 (days 365)))
+  c2 <- credentialCidOf w p
+  Some cred <- queryContractId p c2
+  assertEqual "renewed version" 2 cred.version
+  r <- expectOk "accept after renewal" (tryAcceptOffer w p offer c2 [])
+  Some rc <- queryContractId p r
+  assertEqual "new owner" p rc.owner
+
+-- | Extra (T-KYC-04 analogue without a batch): a party frozen after the offer was made
+-- cannot accept it; freezing twice -> FrozenParty; after a 2-of-3 unfreeze it can.
+t_kyc_x1_frozenPartyCannotReceive : Script ()
+t_kyc_x1_frozenPartyCannotReceive = script do
+  w <- setupLabs ""
+  offer <- offerTo w w.borrower1
+  _ <- expectOk "freeze" (tryFreeze w w.borrower1)
+  expectLabsErrorMeta "FrozenParty" [("frozen", "true")] (tryFreeze w w.borrower1)
+  cred <- credentialCidOf w w.borrower1
+  expectLabsErrorMeta "NotEligible" [("reason", "frozen")] (tryAcceptOffer w w.borrower1 offer cred [])
+  _ <- expectOk "unfreeze" (tryUnfreeze w w.borrower1 [w.mTrustee, w.mAdmin])
+  _ <- expectOk "accept after unfreeze" (tryAcceptOffer w w.borrower1 offer cred [])
+  pure ()
+
+-- | Extra: a CLEAR result from a provider other than the pinned one is refused, so a
+-- compromised officer cannot mint credentials from self-made screenings.
+t_kyc_x2_untrustedProviderRejected : Script ()
+t_kyc_x2_untrustedProviderRejected = script do
+  w <- setupLabs ""
+  fake <- allocateParty "fake-kyc-provider"
+  now <- getTime
+  sc <- submit fake do
+    createCmd ScreeningResult with
+      provider = fake; compliance = w.compliance; subject = w.outsider
+      caseRef = caseRefOf w.outsider; decision = Clear; investorClass = "institutional"
+      country = "US"; flags = []; screenedAt = now
+  expectLabsErrorMeta "ScreeningNotClear" [("reason", "untrustedProvider")]
+    (tryIssueCredential w sc Participant credentialExpiry)
+
+-- | Extra: a screening is single use, and a case reference cannot carry PII.
+t_kyc_x3_screeningSingleUseNoPii : Script ()
+t_kyc_x3_screeningSingleUseNoPii = script do
+  w <- setupLabs ""
+  p <- allocateParty "single-use"
+  sc <- screen w p Clear "institutional" "US" []
+  _ <- issueCredential w sc Participant credentialExpiry
+  r <- tryIssueCredential w sc Participant credentialExpiry
+  case r of
+    Left _ -> pure ()
+    Right _ -> abort "a consumed screening must not issue a second credential"
+  now <- getTime
+  expectPreconditionFailure "caseRef with a name" $
+    trySubmit w.kycProvider (createCmd ScreeningResult with
+      provider = w.kycProvider; compliance = w.compliance; subject = p
+      caseRef = "John Smith 1970"; decision = Clear; investorClass = "institutional"
+      country = "US"; flags = []; screenedAt = now)
+
+-- | Extra: the setup credentials (c.0 step 5) - every user, the host and the protocol
+-- members; protocol members have tier Protocol; the negatives have none.
+t_kyc_x4_setupCredentials : Script ()
+t_kyc_x4_setupCredentials = script do
+  w <- setupLabs ""
+  forA_ (credentialedParties w) \(p, tier, _, _) -> do
+    o <- credentialOf w p
+    case o of
+      Some (_, c) -> assertEqual ("tier of " <> shortName p) tier c.tier
+      None -> abort ("no credential for " <> shortName p)
+  forA_ [w.outsider, w.retail, w.sanctioned] \p -> do
+    o <- credentialOf w p
+    assertEqual ("no credential for " <> shortName p) None o
+  (_, desk) <- expectSome "desk credential" =<< credentialOf w w.desk
+  assertEqual "desk is a protocol member" Protocol desk.tier
+
+-- | Unwrap an optional or abort.
+expectSome : Text -> Optional a -> Script a
+expectSome _ (Some x) = pure x
+expectSome label None = abort (label <> ": expected Some")
+
+-- | T-KYC-04: eligibility is rechecked at batch time. borrower1 (credentialed, with the
+-- F-LEND position "p1") submits a borrow intent while eligible; compliance then freezes
+-- borrower1; the Lenient batch soft-rejects the item with NotEligible (who = borrower1).
+-- No debt is created and the intent is archived.
+t_kyc_04_frozenAfterIntentRejectedAtBatchTime : Script ()
+t_kyc_04_frozenAfterIntentRejectedAtBatchTime = script do
+  w <- setupWorld Parity defaultParams
+  fLendOn w defaultPoolId
+  cid <- submitIntent w w.borrower1 "kyc04" (OpBorrow "p1" 100.0 1.0)
+  _ <- expectOk "freeze after the intent was accepted" (tryFreeze w w.borrower1)
+  r <- batch w Lenient [cid]
+  case r.outcomes of
+    [Rejected {rejection}] -> do
+      assertEqual "rejection id" "labs/NotEligible" (labsId rejection.errorId)
+      assertEqual "who" (Some (partyToText w.borrower1)) (lookup "who" rejection.meta)
+    os -> abort ("expected one rejected outcome, got " <> show (length os))
+  Some (_, pos) <- positionOf w defaultPoolId w.borrower1 "p1"
+  assertEqual "no debt" 0.0 pos.borrowShares
+  gone <- queryContractId w.ops cid
+  assertTrue "intent archived" (isNone gone)

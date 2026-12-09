@@ -1,0 +1,5133 @@
+{
+ "mode": "Parity",
+ "name": "inv_4",
+ "params": {
+  "aprWad": "120000000000000000",
+  "bucket": "2027Q1",
+  "curatorFeeBps": 1000,
+  "escapeGraceSeconds": 172800,
+  "flNoticeSeconds": 0,
+  "haircutBps": 10000,
+  "incentiveWad": "1126760563380281690",
+  "licenceBps": 10,
+  "lltvWad": "625000000000000000",
+  "maturityOffset": 3153600000,
+  "maxDeviationBps": 2500,
+  "maxItems": 100,
+  "maxPerRequester": 5,
+  "maxStalenessSeconds": 172800,
+  "minFirstLossBps": null,
+  "mode": "Parity",
+  "originationFeeBps": 50,
+  "paymentDates": [],
+  "seniorYieldBps": 800,
+  "sku": "B200"
+ },
+ "setup": {
+  "answer": "1000000000000.00000000",
+  "ineligible": [],
+  "receipts": [
+   {
+    "expiryOffset": 3153600000,
+    "hours": "2.078169030E-9",
+    "owner": "borrower1",
+    "passportId": "pp-0001",
+    "positionId": "p1",
+    "post": false,
+    "receiptId": "inv-r1",
+    "sku": "B200"
+   },
+   {
+    "expiryOffset": 3153600000,
+    "hours": "1.202484446E-9",
+    "owner": "borrower1",
+    "passportId": "pp-0001",
+    "positionId": "p1",
+    "post": false,
+    "receiptId": "inv-r2",
+    "sku": "B200"
+   },
+   {
+    "expiryOffset": 3153600000,
+    "hours": "2.9982133616E-8",
+    "owner": "borrower1",
+    "passportId": "pp-0001",
+    "positionId": "p1",
+    "post": false,
+    "receiptId": "inv-r3",
+    "sku": "B200"
+   },
+   {
+    "expiryOffset": 3153600000,
+    "hours": "5.740491836E-9",
+    "owner": "borrower1",
+    "passportId": "pp-0001",
+    "positionId": "p1",
+    "post": false,
+    "receiptId": "inv-r4",
+    "sku": "B200"
+   },
+   {
+    "expiryOffset": 3153600000,
+    "hours": "5.652811630E-9",
+    "owner": "borrower1",
+    "passportId": "pp-0001",
+    "positionId": "p1",
+    "post": false,
+    "receiptId": "inv-r5",
+    "sku": "B200"
+   }
+  ]
+ },
+ "steps": [
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {},
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 0,
+      "loanSeconds": "0",
+      "marketCash": "0",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "0",
+      "tSS": "0"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "0",
+      "flGeneration": 1,
+      "flSupply": "0",
+      "highWater": "0",
+      "hurdleIndex": "1000000000000000000",
+      "idle": "0",
+      "lastSettled": 0,
+      "seniorSupply": "0"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "tag": "OpClearWorthless"
+   },
+   "requester": "anyone",
+   "t": 0
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "22278532",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "22278532000000"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "22278532000000",
+       "Senior": "0"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 0,
+      "loanSeconds": "0",
+      "marketCash": "0",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "0",
+      "tSS": "0"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "22278532",
+      "flGeneration": 1,
+      "flSupply": "22278532000000",
+      "highWater": "22278532",
+      "hurdleIndex": "1000000000000000000",
+      "idle": "22278532",
+      "lastSettled": 0,
+      "seniorSupply": "0"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "22.278532",
+    "tag": "OpFirstLossDeposit"
+   },
+   "requester": "junior1",
+   "t": 0
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "231210706",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "231210706000000"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 0,
+      "loanSeconds": "0",
+      "marketCash": "0",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "0",
+      "tSS": "0"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "253489238",
+      "hurdleIndex": "1000000000000000000",
+      "idle": "253489238",
+      "lastSettled": 0,
+      "seniorSupply": "0"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "231.210706",
+    "tag": "OpFirstLossDeposit"
+   },
+   "requester": "junior1",
+   "t": 0
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "831799655",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "831799655000000"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "831799655000000"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 0,
+      "loanSeconds": "0",
+      "marketCash": "0",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "0",
+      "tSS": "0"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "1085288893",
+      "hurdleIndex": "1000000000000000000",
+      "idle": "1085288893",
+      "lastSettled": 0,
+      "seniorSupply": "831799655000000"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "831.799655",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior2",
+   "t": 0
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "831799655000000"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 0,
+      "loanSeconds": "0",
+      "marketCash": "662243282",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "662243282",
+      "tSS": "662243282000000"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "1085288893",
+      "hurdleIndex": "1000000000000000000",
+      "idle": "423045611",
+      "lastSettled": 0,
+      "seniorSupply": "831799655000000"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "662.243282",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 0
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "528691860",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "528691860718000",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "303107794282000"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 0,
+      "loanSeconds": "0",
+      "marketCash": "556597033",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "556597033",
+      "tSS": "556597033000000"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "556597033",
+      "hurdleIndex": "1000000000000000000",
+      "idle": "0",
+      "lastSettled": 0,
+      "seniorSupply": "303107794282000"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "528.691860718000",
+    "tag": "OpSeniorRedeem"
+   },
+   "requester": "senior2",
+   "t": 0
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "303107794282000"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 0,
+      "loanSeconds": "0",
+      "marketCash": "556597033",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "556597033",
+      "tSS": "556597033000000"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "556597033",
+      "hurdleIndex": "1023316730086250634",
+      "idle": "0",
+      "lastSettled": 9191455,
+      "seniorSupply": "303107794282000"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "tag": "OpSettle"
+   },
+   "requester": "anyone",
+   "t": 9191455
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "303107794282000"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 0,
+      "loanSeconds": "0",
+      "marketCash": "556597033",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "556597033",
+      "tSS": "556597033000000"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "556597033",
+      "hurdleIndex": "1023316730086250634",
+      "idle": "0",
+      "lastSettled": 9191455,
+      "seniorSupply": "303107794282000"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "tag": "OpSettle"
+   },
+   "requester": "anyone",
+   "t": 9191455
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "2784130571",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "2784130564404967"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 0,
+      "loanSeconds": "0",
+      "marketCash": "556597033",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "556597033",
+      "tSS": "556597033000000"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "3340727604",
+      "hurdleIndex": "1036614455824839195",
+      "idle": "2784130571",
+      "lastSettled": 14313978,
+      "seniorSupply": "3087238358686967"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "2784.130571",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior2",
+   "t": 14313978
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 14313978,
+      "loanSeconds": "0",
+      "marketCash": "2179745155",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "2179745155",
+      "tSS": "2179745155000000"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "3340727604",
+      "hurdleIndex": "1036614455824839195",
+      "idle": "1160982449",
+      "lastSettled": 14313978,
+      "seniorSupply": "3087238358686967"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "1623.148122",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 14313978
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "1020699006",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "1020699003582173"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 14313978,
+      "loanSeconds": "0",
+      "marketCash": "2179745155",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "2179745155",
+      "tSS": "2179745155000000"
+     },
+     "positions": {},
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "4361426610",
+      "hurdleIndex": "1036614455824839195",
+      "idle": "2181681455",
+      "lastSettled": 14313978,
+      "seniorSupply": "4107937362269140"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "1020.699006",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior1",
+   "t": 14313978
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 14313978,
+      "loanSeconds": "0",
+      "marketCash": "2179745155",
+      "tBA": "0",
+      "tBS": "0",
+      "tSA": "2179745155",
+      "tSS": "2179745155000000"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "0",
+       "collateral": "2078169030",
+       "feePaidUpTo": "0"
+      }
+     },
+     "treasury": {
+      "cash": "0",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "4361426610",
+      "hurdleIndex": "1036614455824839195",
+      "idle": "2181681455",
+      "lastSettled": 14313978,
+      "seniorSupply": "4107937362269140"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "positionId": "p1",
+    "receipts": [
+     {
+      "expiryOffset": 3153600000,
+      "hours": "2.078169030E-9",
+      "owner": "borrower1",
+      "passportId": "pp-0001",
+      "receiptId": "inv-r1",
+      "sku": "B200"
+     }
+    ],
+    "tag": "OpPostCollateral"
+   },
+   "requester": "borrower1",
+   "t": 14313978
+  },
+  {
+   "answer": "1000000000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 14313978
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "1033889093",
+     "badDebt": "0",
+     "fee": "5195422",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 14313978,
+      "loanSeconds": "0",
+      "marketCash": "1140660640",
+      "tBA": "1039084515",
+      "tBS": "1039084515000000",
+      "tSA": "2179745155",
+      "tSS": "2179745155000000"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1039084515000000",
+       "collateral": "2078169030",
+       "feePaidUpTo": "1039084515"
+      }
+     },
+     "treasury": {
+      "cash": "5195422",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "4361426610",
+      "hurdleIndex": "1036614455824839195",
+      "idle": "2181681455",
+      "lastSettled": 14313978,
+      "seniorSupply": "4107937362269140"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "1039.084515",
+    "maxFee": "1039.084515",
+    "positionId": "p1",
+    "tag": "OpBorrow"
+   },
+   "requester": "borrower1",
+   "t": 14313978
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 14313978,
+      "loanSeconds": "0",
+      "marketCash": "1140660640",
+      "tBA": "1039084515",
+      "tBS": "1039084515000000",
+      "tSA": "2179745155",
+      "tSS": "2179745155000000"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1039084515000000",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1039084515"
+      }
+     },
+     "treasury": {
+      "cash": "5195422",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "4361426610",
+      "hurdleIndex": "1036614455824839195",
+      "idle": "2181681455",
+      "lastSettled": 14313978,
+      "seniorSupply": "4107937362269140"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "positionId": "p1",
+    "receipts": [
+     {
+      "expiryOffset": 3153600000,
+      "hours": "1.202484446E-9",
+      "owner": "borrower1",
+      "passportId": "pp-0001",
+      "receiptId": "inv-r2",
+      "sku": "B200"
+     }
+    ],
+    "tag": "OpPostCollateral"
+   },
+   "requester": "borrower1",
+   "t": 20308454
+  },
+  {
+   "answer": "1000000000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "598236012",
+     "badDebt": "0",
+     "fee": "3006211",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "539418417",
+      "tBA": "1664028287",
+      "tBS": "1626918233241987",
+      "tSA": "2203446704",
+      "tSS": "2179745155000000"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1626918233241987",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "0",
+      "firstLossCapital": "253489238",
+      "flGeneration": 1,
+      "flSupply": "253489238000000",
+      "highWater": "4361426610",
+      "hurdleIndex": "1036614455824839195",
+      "idle": "2181681455",
+      "lastSettled": 14313978,
+      "seniorSupply": "4107937362269140"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "601.242223",
+    "maxFee": "601.242223",
+    "positionId": "p1",
+    "tag": "OpBorrow"
+   },
+   "requester": "borrower1",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "316046862",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "316046862000000"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "316046862000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "539418417",
+      "tBA": "1664028287",
+      "tBS": "1626918233241987",
+      "tSA": "2203446704",
+      "tSS": "2179745155000000"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1626918233241987",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "569536100",
+      "flGeneration": 1,
+      "flSupply": "569536100000000",
+      "highWater": "4701175020",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "2497728317",
+      "lastSettled": 20308454,
+      "seniorSupply": "4110295272282436"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "316.046862",
+    "tag": "OpFirstLossDeposit"
+   },
+   "requester": "junior2",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "316046862000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "539418417",
+      "tBA": "1664028287",
+      "tBS": "1626918233241987",
+      "tSA": "2203446704",
+      "tSS": "2179745155000000"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1626918233241987",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "569536100",
+      "flGeneration": 1,
+      "flSupply": "569536100000000",
+      "highWater": "4701175020",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "2497728317",
+      "lastSettled": 20308454,
+      "seniorSupply": "4110295272282436"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "tag": "OpSettle"
+   },
+   "requester": "anyone",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "316046862000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "1562737708",
+      "tBA": "1664028287",
+      "tBS": "1626918233241987",
+      "tSA": "3226765995",
+      "tSS": "3192057030997293"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1626918233241987",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "569536100",
+      "flGeneration": 1,
+      "flSupply": "569536100000000",
+      "highWater": "4701175020",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "1474409026",
+      "lastSettled": 20308454,
+      "seniorSupply": "4110295272282436"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "1023.319291",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "903400957",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "903400957",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "316046862000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "2466138665",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "3226765995",
+      "tSS": "3192057030997293"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "569536100",
+      "flGeneration": 1,
+      "flSupply": "569536100000000",
+      "highWater": "4701175020",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "1474409026",
+      "lastSettled": 20308454,
+      "seniorSupply": "4110295272282436"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "903.400957",
+    "positionId": "p1",
+    "tag": "OpRepay"
+   },
+   "requester": "borrower1",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "316046862000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "3087238358686967"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "2466138665",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "3226765995",
+      "tSS": "3192057030997293"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "569536100",
+      "flGeneration": 1,
+      "flSupply": "569536100000000",
+      "highWater": "4701175020",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "1474409026",
+      "lastSettled": 20308454,
+      "seniorSupply": "4110295272282436"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "tag": "OpSettle"
+   },
+   "requester": "anyone",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "3455652977",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "3437801407396384"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "316046862000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "6525039766083351"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "2466138665",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "3226765995",
+      "tSS": "3192057030997293"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "569536100",
+      "flGeneration": 1,
+      "flSupply": "569536100000000",
+      "highWater": "8156827997",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "4930062003",
+      "lastSettled": 20308454,
+      "seniorSupply": "7548096679678820"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "3455.652977",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior2",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "316046862000000",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "6525039766083351"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6014797294",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "569536100",
+      "flGeneration": 1,
+      "flSupply": "569536100000000",
+      "highWater": "8156827997",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "1381403374",
+      "lastSettled": 20308454,
+      "seniorSupply": "7548096679678820"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "3548.658629",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "107677165",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "107677165883400",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "208369696116600",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1020699003582173"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "6525039766083351"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6014797294",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "461858935",
+      "flGeneration": 1,
+      "flSupply": "461858934116600",
+      "highWater": "8049150832",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "1273726209",
+      "lastSettled": 20308454,
+      "seniorSupply": "7548096679678820"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "107.677165883400",
+    "tag": "OpFirstLossRedeem"
+   },
+   "requester": "junior2",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "104651920",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "104111298365381",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "208369696116600",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "916587705216792"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "6525039766083351"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6014797294",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "461858935",
+      "flGeneration": 1,
+      "flSupply": "461858934116600",
+      "highWater": "7944498912",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "1169074289",
+      "lastSettled": 20308454,
+      "seniorSupply": "7443985381313439"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "104.111298365381",
+    "tag": "OpSeniorRedeem"
+   },
+   "requester": "senior1",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "4938668487",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "4913155802418592"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "208369696116600",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "5829743507635384"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "6525039766083351"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6014797294",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "461858935",
+      "flGeneration": 1,
+      "flSupply": "461858934116600",
+      "highWater": "12883167399",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "6107742776",
+      "lastSettled": 20308454,
+      "seniorSupply": "12357141183732031"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "4938.668487",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior1",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "1070698752",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "1065167625621829"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "208369696116600",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "5829743507635384"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "7590207391705180"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6014797294",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "461858935",
+      "flGeneration": 1,
+      "flSupply": "461858934116600",
+      "highWater": "13953866151",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "7178441528",
+      "lastSettled": 20308454,
+      "seniorSupply": "13422308809353860"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "1070.698752",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior2",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "4282677608",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "4260553708964384"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "208369696116600",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "7590207391705180"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6014797294",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "8201633",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2357910013296",
+      "firstLossCapital": "461858935",
+      "flGeneration": 1,
+      "flSupply": "461858934116600",
+      "highWater": "18236543759",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "11461119136",
+      "lastSettled": 20308454,
+      "seniorSupply": "17682862518318244"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "4282.677608",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior1",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "1855356",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "1845771958408",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "253489238000000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "208369696116600",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "7590207391705180"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6014797294",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "512138054888",
+      "firstLossCapital": "461858935",
+      "flGeneration": 1,
+      "flSupply": "461858934116600",
+      "highWater": "18234688403",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "11459263780",
+      "lastSettled": 20308454,
+      "seniorSupply": "17681016746359836"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "1.845771958408",
+    "tag": "OpCollectCuratorFees"
+   },
+   "requester": "anyone",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "182258762",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "182258762122000",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "71230475878000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "208369696116600",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "7590207391705180"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6014797294",
+      "tBA": "760627330",
+      "tBS": "743664324414831",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "743664324414831",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "512138054888",
+      "firstLossCapital": "279600173",
+      "flGeneration": 1,
+      "flSupply": "279600171994600",
+      "highWater": "18052429641",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "11277005018",
+      "lastSettled": 20308454,
+      "seniorSupply": "17681016746359836"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "182.258762122000",
+    "tag": "OpFirstLossRedeem"
+   },
+   "requester": "junior1",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "46017953",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "46017953",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "71230475878000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "208369696116600",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "7590207391705180"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6060815247",
+      "tBA": "714609377",
+      "tBS": "698672633241015",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "698672633241015",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "512138054888",
+      "firstLossCapital": "279600173",
+      "flGeneration": 1,
+      "flSupply": "279600171994600",
+      "highWater": "18052429641",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "11277005018",
+      "lastSettled": 20308454,
+      "seniorSupply": "17681016746359836"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "46.017953",
+    "positionId": "p1",
+    "tag": "OpRepay"
+   },
+   "requester": "borrower1",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "151422258",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "151422258167933",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "71230475878000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "56947437948667",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "7590207391705180"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6060815247",
+      "tBA": "714609377",
+      "tBS": "698672633241015",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "698672633241015",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "512138054888",
+      "firstLossCapital": "128177915",
+      "flGeneration": 1,
+      "flSupply": "128177913826667",
+      "highWater": "17901007383",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "11125582760",
+      "lastSettled": 20308454,
+      "seniorSupply": "17681016746359836"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "151.422258167933",
+    "tag": "OpFirstLossRedeem"
+   },
+   "requester": "junior2",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "20130919",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "20130919314853",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "71230475878000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "7590207391705180"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20308454,
+      "loanSeconds": "6228767187139140",
+      "marketCash": "6060815247",
+      "tBA": "714609377",
+      "tBS": "698672633241015",
+      "tSA": "6775424624",
+      "tSS": "6702544232393140"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "698672633241015",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "512138054888",
+      "firstLossCapital": "108046996",
+      "flGeneration": 1,
+      "flSupply": "108046994511814",
+      "highWater": "17880876464",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "11105451841",
+      "lastSettled": 20308454,
+      "seniorSupply": "17681016746359836"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "20.130919314853",
+    "tag": "OpFirstLossRedeem"
+   },
+   "requester": "junior2",
+   "t": 20308454
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "71230475878000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "7590207391705180"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20929555,
+      "loanSeconds": "6672611785803217",
+      "marketCash": "10471900718",
+      "tBA": "716298283",
+      "tBS": "698672633241015",
+      "tSA": "11188199001",
+      "tSS": "11065094062998200"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "698672633241015",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "512138054888",
+      "firstLossCapital": "108046996",
+      "flGeneration": 1,
+      "flSupply": "108046994511814",
+      "highWater": "17880876464",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "6694366370",
+      "lastSettled": 20308454,
+      "seniorSupply": "17681016746359836"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "4411.085471",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 20929555
+  },
+  {
+   "answer": "733400000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 20929555
+  },
+  {
+   "answer": "1000000000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 20929556
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "71230475878000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "7590207391705180"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20929556,
+      "loanSeconds": "6672612502101500",
+      "marketCash": "14037320246",
+      "tBA": "716298285",
+      "tBS": "698672633241015",
+      "tSA": "14753618531",
+      "tSS": "14591282901865948"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "698672633241015",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "512138054888",
+      "firstLossCapital": "108046996",
+      "flGeneration": 1,
+      "flSupply": "108046994511814",
+      "highWater": "17880876464",
+      "hurdleIndex": "1052377927353745990",
+      "idle": "3128946842",
+      "lastSettled": 20308454,
+      "seniorSupply": "17681016746359836"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "3565.419528",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 20929556
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "4797860017",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "4772666553794827"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "71230475878000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12362873945500007"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20929556,
+      "loanSeconds": "6672612502101500",
+      "marketCash": "14037320246",
+      "tBA": "716298285",
+      "tBS": "698672633241015",
+      "tSA": "14753618531",
+      "tSS": "14591282901865948"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "698672633241015",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "680141217009",
+      "firstLossCapital": "108046996",
+      "flGeneration": 1,
+      "flSupply": "108046994511814",
+      "highWater": "22680425389",
+      "hurdleIndex": "1054036055297518862",
+      "idle": "7926806859",
+      "lastSettled": 20929556,
+      "seniorSupply": "22453851303316784"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "4797.860017",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior2",
+   "t": 20929556
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "71230475878000",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12362873945500007"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20929556,
+      "loanSeconds": "6672612502101500",
+      "marketCash": "14037320246",
+      "tBA": "716298285",
+      "tBS": "698672633241015",
+      "tSA": "14753618531",
+      "tSS": "14591282901865948"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "698672633241015",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "680141217009",
+      "firstLossCapital": "108046996",
+      "flGeneration": 1,
+      "flSupply": "108046994511814",
+      "highWater": "22680425389",
+      "hurdleIndex": "1054036055297518862",
+      "idle": "7926806859",
+      "lastSettled": 20929556,
+      "seniorSupply": "22453851303316784"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "tag": "OpSettle"
+   },
+   "requester": "anyone",
+   "t": 20929556
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "39283607",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "39283607446717",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "31946868431283",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12362873945500007"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 20929556,
+      "loanSeconds": "6672612502101500",
+      "marketCash": "14037320246",
+      "tBA": "716298285",
+      "tBS": "698672633241015",
+      "tSA": "14753618531",
+      "tSS": "14591282901865948"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "698672633241015",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "68763389",
+      "flGeneration": 1,
+      "flSupply": "68763387065097",
+      "highWater": "22660819834",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "7887523252",
+      "lastSettled": 28149163,
+      "seniorSupply": "22455807240788658"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "39.283607446717",
+    "tag": "OpFirstLossRedeem"
+   },
+   "requester": "junior1",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "31946868431283",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12362873945500007"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "18108859748",
+      "tBA": "735976337",
+      "tBS": "698672633241015",
+      "tSA": "18844836085",
+      "tSS": "18612659199707145"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "698672633241015",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "68763389",
+      "flGeneration": 1,
+      "flSupply": "68763387065097",
+      "highWater": "22660819834",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "3815983750",
+      "lastSettled": 28149163,
+      "seniorSupply": "22455807240788658"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "4071.539502",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "323535197",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "323535197",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "31946868431283",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12362873945500007"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "18432394945",
+      "tBA": "412441140",
+      "tBS": "391536144353413",
+      "tSA": "18844836085",
+      "tSS": "18612659199707145"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "391536144353413",
+       "collateral": "3280653476",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "68763389",
+      "flGeneration": 1,
+      "flSupply": "68763387065097",
+      "highWater": "22660819834",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "3815983750",
+      "lastSettled": 28149163,
+      "seniorSupply": "22455807240788658"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "323.535197",
+    "positionId": "p1",
+    "tag": "OpRepay"
+   },
+   "requester": "borrower1",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "31946868431283",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12362873945500007"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "18432394945",
+      "tBA": "412441140",
+      "tBS": "391536144353413",
+      "tSA": "18844836085",
+      "tSS": "18612659199707145"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "391536144353413",
+       "collateral": "33262787092",
+       "feePaidUpTo": "1664028287"
+      }
+     },
+     "treasury": {
+      "cash": "10056989",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "68763389",
+      "flGeneration": 1,
+      "flSupply": "68763387065097",
+      "highWater": "22660819834",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "3815983750",
+      "lastSettled": 28149163,
+      "seniorSupply": "22455807240788658"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "positionId": "p1",
+    "receipts": [
+     {
+      "expiryOffset": 3153600000,
+      "hours": "2.9982133616E-8",
+      "owner": "borrower1",
+      "passportId": "pp-0001",
+      "receiptId": "inv-r3",
+      "sku": "B200"
+     }
+    ],
+    "tag": "OpPostCollateral"
+   },
+   "requester": "borrower1",
+   "t": 28149163
+  },
+  {
+   "answer": "1000000000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "14922369410",
+     "badDebt": "0",
+     "fee": "68697398",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "31946868431283",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12362873945500007"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "3441328137",
+      "tBA": "15403507948",
+      "tBS": "14622765595684538",
+      "tSA": "18844836085",
+      "tSS": "18612659199707145"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "14622765595684538",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "68763389",
+      "flGeneration": 1,
+      "flSupply": "68763387065097",
+      "highWater": "22660819834",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "3815983750",
+      "lastSettled": 28149163,
+      "seniorSupply": "22455807240788658"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "14991.066808",
+    "maxFee": "14991.066808",
+    "positionId": "p1",
+    "tag": "OpBorrow"
+   },
+   "requester": "borrower1",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "3898033130",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "3874524694519702",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "31946868431283",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "8488349250980305"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "3359278757",
+      "tBA": "15403507948",
+      "tBS": "14622765595684538",
+      "tSA": "18762786705",
+      "tSS": "18531620705097799"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "14622765595684538",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "68763389",
+      "flGeneration": 1,
+      "flSupply": "68763387065097",
+      "highWater": "18762786704",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "0",
+      "lastSettled": 28149163,
+      "seniorSupply": "18581282546268956"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "3874.524694519702",
+    "tag": "OpSeniorRedeem"
+   },
+   "requester": "senior2",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "3678836127",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "3656649634237977"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "31946868431283",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "36816518633814",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12144998885218282"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "3359278757",
+      "tBA": "15403507948",
+      "tBS": "14622765595684538",
+      "tSA": "18762786705",
+      "tSS": "18531620705097799"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "14622765595684538",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "68763389",
+      "flGeneration": 1,
+      "flSupply": "68763387065097",
+      "highWater": "22441622831",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "3678836127",
+      "lastSettled": 28149163,
+      "seniorSupply": "22237932180506933"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "3678.836127",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior2",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "508002922",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "508002907705527"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "31946868431283",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12144998885218282"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "3359278757",
+      "tBA": "15403507948",
+      "tBS": "14622765595684538",
+      "tSA": "18762786705",
+      "tSS": "18531620705097799"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "14622765595684538",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "576766311",
+      "flGeneration": 1,
+      "flSupply": "576766294770624",
+      "highWater": "22949625753",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "4186839049",
+      "lastSettled": 28149163,
+      "seniorSupply": "22237932180506933"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "508.002922",
+    "tag": "OpFirstLossDeposit"
+   },
+   "requester": "junior2",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "11056811",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "11056811164067",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "20890057267216",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12144998885218282"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "3359278757",
+      "tBA": "15403507948",
+      "tBS": "14622765595684538",
+      "tSA": "18762786705",
+      "tSS": "18531620705097799"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "14622765595684538",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "565709500",
+      "flGeneration": 1,
+      "flSupply": "565709483606557",
+      "highWater": "22938568942",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "4175782238",
+      "lastSettled": 28149163,
+      "seniorSupply": "22237932180506933"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "11.056811164067",
+    "tag": "OpFirstLossRedeem"
+   },
+   "requester": "junior1",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "942052660",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "942052632700676"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12144998885218282"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "3359278757",
+      "tBA": "15403507948",
+      "tBS": "14622765595684538",
+      "tSA": "18762786705",
+      "tSS": "18531620705097799"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "14622765595684538",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "23880621602",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "5117834898",
+      "lastSettled": 28149163,
+      "seniorSupply": "22237932180506933"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "942.052660",
+    "tag": "OpFirstLossDeposit"
+   },
+   "requester": "junior1",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12144998885218282"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "6678194688",
+      "tBA": "15403507948",
+      "tBS": "14622765595684538",
+      "tSA": "22081702636",
+      "tSS": "21809646093994284"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "14622765595684538",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "23880621602",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "1798918967",
+      "lastSettled": 28149163,
+      "seniorSupply": "22237932180506933"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "3318.915931",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "13897044870",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "13897044870",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "10090297216599768"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12144998885218282"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "20575239558",
+      "tBA": "1506463078",
+      "tBS": "1430106475863069",
+      "tSA": "22081702636",
+      "tSS": "21809646093994284"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1430106475863069",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "23880621602",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "1798918967",
+      "lastSettled": 28149163,
+      "seniorSupply": "22237932180506933"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "13897.044870",
+    "positionId": "p1",
+    "tag": "OpRepay"
+   },
+   "requester": "borrower1",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "2261907914",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "2248266696552446"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "12338563913152214"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12144998885218282"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "20575239558",
+      "tBA": "1506463078",
+      "tBS": "1430106475863069",
+      "tSA": "22081702636",
+      "tSS": "21809646093994284"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1430106475863069",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "26142529516",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "4060826881",
+      "lastSettled": 28149163,
+      "seniorSupply": "24486198877059379"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "2261.907914",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior1",
+   "t": 28149163
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "485972553",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "483041727554815"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "12821605640707029"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12144998885218282"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "20575239558",
+      "tBA": "1506463078",
+      "tBS": "1430106475863069",
+      "tSA": "22081702636",
+      "tSS": "21809646093994284"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1430106475863069",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636078688883",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "26628502069",
+      "hurdleIndex": "1073340281789346244",
+      "idle": "4546799434",
+      "lastSettled": 28149163,
+      "seniorSupply": "24969240604614194"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "485.972553",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior1",
+   "t": 28149163
+  },
+  {
+   "answer": "277300000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 28149164
+  },
+  {
+   "answer": "1000000000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 28149165
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "46317369",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "46038036079472"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "12821605640707029"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12191036921297754"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "20575239558",
+      "tBA": "1506463078",
+      "tBS": "1430106475863069",
+      "tSA": "22081702636",
+      "tSS": "21809646093994284"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1430106475863069",
+       "collateral": "33262787092",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636079682852",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "26674819449",
+      "hurdleIndex": "1073340287235009774",
+      "idle": "4593116803",
+      "lastSettled": 28149165,
+      "seniorSupply": "25015278641687635"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "46.317369",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior2",
+   "t": 28149165
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "12821605640707029"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12191036921297754"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149163,
+      "loanSeconds": "11844004614575495",
+      "marketCash": "20575239558",
+      "tBA": "1506463078",
+      "tBS": "1430106475863069",
+      "tSA": "22081702636",
+      "tSS": "21809646093994284"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1430106475863069",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636079682852",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "26674819449",
+      "hurdleIndex": "1073340287235009774",
+      "idle": "4593116803",
+      "lastSettled": 28149165,
+      "seniorSupply": "25015278641687635"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "positionId": "p1",
+    "receipts": [
+     {
+      "expiryOffset": 3153600000,
+      "hours": "5.740491836E-9",
+      "owner": "borrower1",
+      "passportId": "pp-0001",
+      "receiptId": "inv-r4",
+      "sku": "B200"
+     }
+    ],
+    "tag": "OpPostCollateral"
+   },
+   "requester": "borrower1",
+   "t": 28149165
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "2870245918",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "12821605640707029"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12191036921297754"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149165,
+      "loanSeconds": "11844007627501651",
+      "marketCash": "17704993640",
+      "tBA": "4376709007",
+      "tBS": "4154871061712687",
+      "tSA": "22081702647",
+      "tSS": "21809646093994284"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "4154871061712687",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636079682852",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "26674819449",
+      "hurdleIndex": "1073340287235009774",
+      "idle": "4593116803",
+      "lastSettled": 28149165,
+      "seniorSupply": "25015278641687635"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "2870.245918",
+    "maxFee": "2870.245918",
+    "positionId": "p1",
+    "tag": "OpBorrow"
+   },
+   "requester": "borrower1",
+   "t": 28149165
+  },
+  {
+   "answer": "386400000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 28149166
+  },
+  {
+   "answer": "1000000000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 28149167
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "12821605640707029"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "12191036921297754"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 28149167,
+      "loanSeconds": "11844016380919665",
+      "marketCash": "19463698063",
+      "tBA": "4376709040",
+      "tBS": "4154871061712687",
+      "tSA": "23840407103",
+      "tSS": "23546682481334777"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "4154871061712687",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "2636079682852",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "26674819449",
+      "hurdleIndex": "1073340287235009774",
+      "idle": "2834412380",
+      "lastSettled": 28149165,
+      "seniorSupply": "25015278641687635"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "1758.704423",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 28149167
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "10306890838",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "10236813702813724",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "12821605640707029"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 29447871,
+      "loanSeconds": "17528065918003825",
+      "marketCash": "11991219605",
+      "tBA": "4398337843",
+      "tBS": "4154871061712687",
+      "tSA": "16389557448",
+      "tSS": "16172958030815594"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "4154871061712687",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "4784257118638",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "16389557447",
+      "hurdleIndex": "1076876445203233595",
+      "idle": "0",
+      "lastSettled": 29447871,
+      "seniorSupply": "14780613116309697"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "10236.813702813724",
+    "tag": "OpSeniorRedeem"
+   },
+   "requester": "senior2",
+   "t": 29447871
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "3201550115",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "3201550115",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "12821605640707029"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 29447871,
+      "loanSeconds": "17528065918003825",
+      "marketCash": "15192769720",
+      "tBA": "1196787728",
+      "tBS": "1130540416720521",
+      "tSA": "16389557448",
+      "tSS": "16172958030815594"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1130540416720521",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "4784257118638",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "16389557447",
+      "hurdleIndex": "1076876445203233595",
+      "idle": "0",
+      "lastSettled": 29447871,
+      "seniorSupply": "14780613116309697"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "3201.550115",
+    "positionId": "p1",
+    "tag": "OpRepay"
+   },
+   "requester": "borrower1",
+   "t": 29447871
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "6394014541",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "6350541273842191",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "544819426339341",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "6471064366864838"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 29447871,
+      "loanSeconds": "17528065918003825",
+      "marketCash": "8798755179",
+      "tBA": "1196787728",
+      "tBS": "1130540416720521",
+      "tSA": "9995542907",
+      "tSS": "9863444845472010"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1130540416720521",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "4784257118638",
+      "firstLossCapital": "1507762160",
+      "flGeneration": 1,
+      "flSupply": "1507762116307233",
+      "highWater": "9995542906",
+      "hurdleIndex": "1076876445203233595",
+      "idle": "0",
+      "lastSettled": 29447871,
+      "seniorSupply": "8430071842467506"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "6350.541273842191",
+    "tag": "OpSeniorRedeem"
+   },
+   "requester": "senior1",
+   "t": 29447871
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "190355383",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "190355377483776"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "735174803823117",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "6471064366864838"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 29447871,
+      "loanSeconds": "17528065918003825",
+      "marketCash": "8798755179",
+      "tBA": "1196787728",
+      "tBS": "1130540416720521",
+      "tSA": "9995542907",
+      "tSS": "9863444845472010"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1130540416720521",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "9003317546957",
+      "firstLossCapital": "1698117543",
+      "flGeneration": 1,
+      "flSupply": "1698117493791009",
+      "highWater": "10228569923",
+      "hurdleIndex": "1102473899382397543",
+      "idle": "190355383",
+      "lastSettled": 38818042,
+      "seniorSupply": "8434290902895825"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "190.355383",
+    "tag": "OpFirstLossDeposit"
+   },
+   "requester": "junior2",
+   "t": 38818042
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "2784586850",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "2741218874871734"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "735174803823117",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "9212283241736572"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 29447871,
+      "loanSeconds": "17528065918003825",
+      "marketCash": "8798755179",
+      "tBA": "1196787728",
+      "tBS": "1130540416720521",
+      "tSA": "9995542907",
+      "tSS": "9863444845472010"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1130540416720521",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "13080461317658",
+      "firstLossCapital": "1698117543",
+      "flGeneration": 1,
+      "flSupply": "1698117493791009",
+      "highWater": "13054573248",
+      "hurdleIndex": "1127908976269890900",
+      "idle": "2974942233",
+      "lastSettled": 47912595,
+      "seniorSupply": "11179586921538260"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "2784.586850",
+    "tag": "OpSeniorDeposit"
+   },
+   "requester": "senior1",
+   "t": 47912595
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "7459284057",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "7343110971988221",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "735174803823117",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "1869172269748351"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 47912595,
+      "loanSeconds": "39626421002110897",
+      "marketCash": "4314413355",
+      "tBA": "1280875837",
+      "tBS": "1130540416720521",
+      "tSA": "5595289192",
+      "tSS": "5475282403895236"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1130540416720521",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "13080461317658",
+      "firstLossCapital": "1698117543",
+      "flGeneration": 1,
+      "flSupply": "1698117493791009",
+      "highWater": "5595289191",
+      "hurdleIndex": "1127908976269890900",
+      "idle": "0",
+      "lastSettled": 47912595,
+      "seniorSupply": "3836475949550039"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "7343.110971988221",
+    "tag": "OpSeniorRedeem"
+   },
+   "requester": "senior1",
+   "t": 47912595
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "1279183742",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "1259261358129464",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "962942689967892",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "735174803823117",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "609910911618887"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 47912595,
+      "loanSeconds": "39626421002110897",
+      "marketCash": "3035229613",
+      "tBA": "1280875837",
+      "tBS": "1130540416720521",
+      "tSA": "4316105450",
+      "tSS": "4223534372003893"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1130540416720521",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "13080461317658",
+      "firstLossCapital": "1698117543",
+      "flGeneration": 1,
+      "flSupply": "1698117493791009",
+      "highWater": "4316105449",
+      "hurdleIndex": "1127908976269890900",
+      "idle": "0",
+      "lastSettled": 47912595,
+      "seniorSupply": "2577214591420575"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "shares": "1259.261358129464",
+    "tag": "OpSeniorRedeem"
+   },
+   "requester": "senior1",
+   "t": 47912595
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "655483095",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "655483076005047"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "1618425765972939",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "735174803823117",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "609910911618887"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 47912595,
+      "loanSeconds": "39626421002110897",
+      "marketCash": "3035229613",
+      "tBA": "1280875837",
+      "tBS": "1130540416720521",
+      "tSA": "4316105450",
+      "tSS": "4223534372003893"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1130540416720521",
+       "collateral": "39003278928",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "13080461317658",
+      "firstLossCapital": "2353600638",
+      "flGeneration": 1,
+      "flSupply": "2353600569796056",
+      "highWater": "4971588544",
+      "hurdleIndex": "1127908976269890900",
+      "idle": "655483095",
+      "lastSettled": 47912595,
+      "seniorSupply": "2577214591420575"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "655.483095",
+    "tag": "OpFirstLossDeposit"
+   },
+   "requester": "junior1",
+   "t": 47912595
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "1618425765972939",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "735174803823117",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "609910911618887"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 47912595,
+      "loanSeconds": "39626421002110897",
+      "marketCash": "3035229613",
+      "tBA": "1280875837",
+      "tBS": "1130540416720521",
+      "tSA": "4316105450",
+      "tSS": "4223534372003893"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "1130540416720521",
+       "collateral": "44656090558",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "13080461317658",
+      "firstLossCapital": "2353600638",
+      "flGeneration": 1,
+      "flSupply": "2353600569796056",
+      "highWater": "4971588544",
+      "hurdleIndex": "1127908976269890900",
+      "idle": "655483095",
+      "lastSettled": 47912595,
+      "seniorSupply": "2577214591420575"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "positionId": "p1",
+    "receipts": [
+     {
+      "expiryOffset": 3153600000,
+      "hours": "5.652811630E-9",
+      "owner": "borrower1",
+      "passportId": "pp-0001",
+      "receiptId": "inv-r5",
+      "sku": "B200"
+     }
+    ],
+    "tag": "OpPostCollateral"
+   },
+   "requester": "borrower1",
+   "t": 47912595
+  },
+  {
+   "answer": "1000000000000.00000000",
+   "emergency": true,
+   "expect": {
+    "ok": true
+   },
+   "kind": "publish",
+   "t": 47912595
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "2826405815",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "1618425765972939",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "735174803823117",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "609910911618887"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 47912595,
+      "loanSeconds": "39626421002110897",
+      "marketCash": "208823798",
+      "tBA": "4107281652",
+      "tBS": "3625213136698716",
+      "tSA": "4316105450",
+      "tSS": "4223534372003893"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "3625213136698716",
+       "collateral": "44656090558",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "13080461317658",
+      "firstLossCapital": "2353600638",
+      "flGeneration": 1,
+      "flSupply": "2353600569796056",
+      "highWater": "4971588544",
+      "hurdleIndex": "1127908976269890900",
+      "idle": "655483095",
+      "lastSettled": 47912595,
+      "seniorSupply": "2577214591420575"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "2826.405815",
+    "maxFee": "2826.405815",
+    "positionId": "p1",
+    "tag": "OpBorrow"
+   },
+   "requester": "borrower1",
+   "t": 47912595
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "0",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "0",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "1618425765972939",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "735174803823117",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "609910911618887"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 47912595,
+      "loanSeconds": "39626421002110897",
+      "marketCash": "683590203",
+      "tBA": "4107281652",
+      "tBS": "3625213136698716",
+      "tSA": "4790871855",
+      "tSS": "4688118069837411"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "3625213136698716",
+       "collateral": "44656090558",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "13080461317658",
+      "firstLossCapital": "2353600638",
+      "flGeneration": 1,
+      "flSupply": "2353600569796056",
+      "highWater": "4971588544",
+      "hurdleIndex": "1127908976269890900",
+      "idle": "180716690",
+      "lastSettled": 47912595,
+      "seniorSupply": "2577214591420575"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "474.766405",
+    "tag": "OpCuratorAllocate"
+   },
+   "requester": "curator",
+   "t": 47912595
+  },
+  {
+   "expect": {
+    "fill": {
+     "assetsIn": "1693842953",
+     "assetsOut": "0",
+     "badDebt": "0",
+     "fee": "0",
+     "refund": "0",
+     "repaid": "1693842953",
+     "seizedHourAtoms": "0",
+     "sharesBurned": "0",
+     "sharesMinted": "0"
+    },
+    "ok": true,
+    "state": {
+     "holdings": {
+      "junior1": {
+       "FirstLoss": "1618425765972939",
+       "Senior": "0"
+      },
+      "junior2": {
+       "FirstLoss": "735174803823117",
+       "Senior": "0"
+      },
+      "senior1": {
+       "FirstLoss": "0",
+       "Senior": "609910911618887"
+      },
+      "senior2": {
+       "FirstLoss": "0",
+       "Senior": "1954223218484030"
+      }
+     },
+     "market": {
+      "badDebtTotal": "0",
+      "lastAccrual": 47912595,
+      "loanSeconds": "39626421002110897",
+      "marketCash": "2377433156",
+      "tBA": "2413438699",
+      "tBS": "2130175239327136",
+      "tSA": "4790871855",
+      "tSS": "4688118069837411"
+     },
+     "positions": {
+      "p1": {
+       "borrowShares": "2130175239327136",
+       "collateral": "44656090558",
+       "feePaidUpTo": "15403507948"
+      }
+     },
+     "treasury": {
+      "cash": "78754387",
+      "licencePaid": "0"
+     },
+     "vault": {
+      "badDebtBooked": "0",
+      "badDebtCovered": "0",
+      "curatorFeeShares": "13080461317658",
+      "firstLossCapital": "2353600638",
+      "flGeneration": 1,
+      "flSupply": "2353600569796056",
+      "highWater": "4971588544",
+      "hurdleIndex": "1127908976269890900",
+      "idle": "180716690",
+      "lastSettled": 47912595,
+      "seniorSupply": "2577214591420575"
+     }
+    }
+   },
+   "kind": "intent",
+   "op": {
+    "assets": "1693.842953",
+    "positionId": "p1",
+    "tag": "OpRepay"
+   },
+   "requester": "borrower1",
+   "t": 47912595
+  }
+ ]
+}

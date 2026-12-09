@@ -1,0 +1,374 @@
+-- | T-MUT (BUILD_SPEC c.4): the mutation witnesses, as executable Daml.
+--
+-- The Solidity Labs contracts were mutation-tested: 41 behaviours (55 EVM mutants) are the
+-- regression bar. A mutant is "killed" when at least one test that exercises the behaviour
+-- fails on the mutated code. This module makes the c.4 mapping executable on the Daml side:
+-- `mut_<nn>` runs the Daml tests that witness behaviour <nn> (they must all pass on the real
+-- kernel), and `mutantTable` records the behaviour, the Python mutation variants that
+-- `tests/test_mutants.py` applies to the reference twin (same labels: 09a, 09b, ...), and
+-- the c.4 witness ids.
+--
+-- Phase 0 (this module + tests/test_mutants.py):
+--   * Python applies every variant to the reference and checks a listed witness fails;
+--   * Daml runs the same witnesses against the real kernel and ledger code (they pass).
+-- Gate G1 (not Phase 0) re-applies the mutations to the Daml source itself
+-- (`Labs.Pool.Logic`), rebuilds and expects a `mut_<nn>` to fail.
+--
+-- Every c.4 witness id now has a Daml script of its own name. T-INV-01/02/04 are
+-- `t_inv_01` / `t_inv_02` / `t_inv_04` (one invariant after every handler call of all eight
+-- frozen runs; `t_inv_seq0..7` check all six at once). T-KYC-04 is `t_kyc_04` (a borrower
+-- frozen after submitting an intent is soft-rejected NotEligible at batch time); mutant 41
+-- also keeps its earlier witnesses `t_batch_08_lenientRejectsOneItem` and
+-- `t_kyc_x1_frozenPartyCannotReceive`.
+--
+-- Canton/Daml concept: Daml Script tests are ordinary values of type `Script ()`, so a
+-- witness can be called from another script; every `mut_<nn>` reuses the same IDE ledger
+-- for its witnesses (each witness allocates its own parties).
+module Test.Mutants where
+
+import Daml.Script
+import DA.Action (unless)
+import qualified Test.Batch as Bat
+import qualified Test.Fees as Fee
+import qualified Test.FirstLoss as Fly
+import qualified Test.Invariants as Inv
+import qualified Test.Kyc as Kyc
+import qualified Test.Lending as Lend
+import qualified Test.Oracle as Ora
+import qualified Test.Receipts as Rcp
+
+-- | One c.4 row: number, behaviour, Python variant labels, Daml witness ids.
+data Mutant = Mutant with
+    number : Int
+    behaviour : Text
+    pythonVariants : [Text]
+    witnesses : [Text]
+  deriving (Eq, Show)
+
+mutantTable : [Mutant]
+mutantTable =
+  [ Mutant 1 "receipt transfer unrestricted" ["01"] ["T-RCP-04", "T-RCP-05"]
+  , Mutant 2 "bad debt charged repeatedly" ["02"] ["T-LEND-12"]
+  , Mutant 3 "origination fee not taken from the loan" ["03"] ["T-FEE-01", "T-FEE-02"]
+  , Mutant 4 "rollovers pay origination again" ["04"] ["T-FEE-03"]
+  , Mutant 5 "licence clock loses time" ["05"] ["T-FEE-19"]
+  , Mutant 6 "a senior loss comes off the mark" ["06"] ["T-FEE-13"]
+  , Mutant 7 "a covered loss stays on the mark" ["07"] ["T-FEE-12"]
+  , Mutant 8 "the mark falls with the vault" ["08"] ["T-FEE-14"]
+  , Mutant 9 "curator paid twice or double" ["09a", "09b"] ["T-FEE-06", "T-FEE-17"]
+  , Mutant 10 "deposits counted as income" ["10"] ["T-FEE-08"]
+  , Mutant 11 "withdrawals not taken off the mark" ["11"] ["T-FEE-10"]
+  , Mutant 12 "quoted or deposit price ignores the fee" ["12a", "12b"] ["T-FEE-07", "T-FEE-09"]
+  , Mutant 13 "last lender leaves the fee behind" ["13"] ["T-FEE-11"]
+  , Mutant 14 "seniors earn without limit" ["14"] ["T-FLY-06", "T-INV-04"]
+  , Mutant 15 "the curator's fee comes out of the seniors' yield" ["15"] ["T-FEE-06", "T-FLY-01"]
+  , Mutant 16 "losses never reach first-loss" ["16"] ["T-LEND-10", "T-FLY-10"]
+  , Mutant 17 "the excess vanishes" ["17"] ["T-INV-01", "T-FLY-01"]
+  , Mutant 18 "senior value includes first-loss money" ["18a", "18b"] ["T-FLY-05", "T-FLY-07"]
+  , Mutant 19 "the hurdle never rises" ["19"] ["T-FLY-08", "T-FLY-09"]
+  , Mutant 20 "settling loses the yield or counts days twice" ["20a", "20b"] ["T-FLY-09", "T-INV-02"]
+  , Mutant 21 "dust stays owed to nobody" ["21"] ["T-FLY-26"]
+  , Mutant 22 "the hurdle ignores interest kept by seniors" ["22"] ["T-FLY-24"]
+  , Mutant 23 "the next senior inherits an old hurdle" ["23"] ["T-FLY-29"]
+  , Mutant 24 "a deposit skips settlement" ["24"] ["T-FEE-09", "T-FLY-23"]
+  , Mutant 25 "a late investor catches past earnings" ["25"] ["T-FLY-23"]
+  , Mutant 26 "anyone can draw or book first-loss capital" ["26a", "26b"] ["T-LEND-17", "T-FLY-38"]
+  , Mutant 27 "first-loss exit not recorded, stays on the mark, or raises no cash" ["27a", "27b", "27c", "27d", "27e"] ["T-FLY-27", "T-FLY-28"]
+  , Mutant 28 "first-loss can leave ahead of a loss" ["28"] ["T-FLY-11"]
+  , Mutant 29 "a shortfall follows new first-loss money" ["29"] ["T-FLY-14"]
+  , Mutant 30 "the tranche or treasury can be rebound" ["30a", "30b"] ["T-FEE-27", "T-FLY-32"]
+  , Mutant 31 "anyone can lend or pull the pool" ["31a", "31b"] ["T-LEND-15"]
+  , Mutant 32 "anyone can burn valuable shares" ["32"] ["T-FLY-16"]
+  , Mutant 33 "clearing moves a loss onto seniors" ["33"] ["T-FLY-17"]
+  , Mutant 34 "any senior yield accepted" ["34"] ["T-FLY-34"]
+  , Mutant 35 "fee recipient can block depositors" ["35"] ["T-FEE-15"]
+  , Mutant 36 "licence paid repeatedly" ["36"] ["T-FEE-21", "T-FEE-22"]
+  , Mutant 37 "Labs withdraws or co-invests ahead of the licence" ["37a", "37b", "37c"] ["T-FEE-23", "T-FLY-37"]
+  , Mutant 38 "anyone moves Labs' money" ["38a", "38b", "38c"] ["T-FEE-25", "T-FLY-38"]
+  , Mutant 39 "healthy positions liquidatable" ["39"] ["T-LEND-06"]
+  , Mutant 40 "stale prices accepted" ["40"] ["T-LEND-07", "T-ORA-08"]
+  , Mutant 41 "frozen wallets stay eligible" ["41"] ["T-KYC-04", "T-LEND-16"]
+  ]
+
+-- | T-MUT-00: the table has the 41 behaviours of c.4, numbered 1..41, each with a witness.
+mut_00_tableIsComplete : Script ()
+mut_00_tableIsComplete = do
+  unless (map (\m -> m.number) mutantTable == [1 .. 41]) $ abort "mutantTable must list behaviours 1..41 in order"
+  unless (all (\m -> not (null m.witnesses) && not (null m.pythonVariants)) mutantTable) $
+    abort "every behaviour needs a witness and a Python variant"
+  debug ("T-MUT: " <> show (length mutantTable) <> " behaviours, "
+         <> show (sum (map (\m -> length m.pythonVariants) mutantTable)) <> " Python variants")
+
+-- | 1. receipt transfer unrestricted. Killed by T-RCP-04, T-RCP-05.
+-- Python variants (tests/test_mutants.py): 01.
+mut_01 : Script ()
+mut_01 = do
+  Rcp.t_rcp_04_transferToNonAllowlistedReverts
+  Rcp.t_rcp_05_pledgedReceiptStaysRestricted
+
+-- | 2. bad debt charged repeatedly. Killed by T-LEND-12.
+-- Python variants (tests/test_mutants.py): 02.
+mut_02 : Script ()
+mut_02 = do
+  Lend.t_lend_12_coverIsIdempotent
+
+-- | 3. origination fee not taken from the loan. Killed by T-FEE-01, T-FEE-02.
+-- Python variants (tests/test_mutants.py): 03.
+mut_03 : Script ()
+mut_03 = do
+  Fee.t_fee_01_theBorrowerPaysOriginationOutOfTheAmountDrawn
+  Fee.t_fee_02_originationComesFromTheBorrowerNotTheLenders
+
+-- | 4. rollovers pay origination again. Killed by T-FEE-03.
+-- Python variants (tests/test_mutants.py): 04.
+mut_04 : Script ()
+mut_04 = do
+  Fee.t_fee_03_rollingALoanPaysNoSecondFee
+
+-- | 5. licence clock loses time. Killed by T-FEE-19.
+-- Python variants (tests/test_mutants.py): 05.
+mut_05 : Script ()
+mut_05 = do
+  Fee.t_fee_19_theLicenceFollowsTheBalanceOverTime
+
+-- | 6. a senior loss comes off the mark. Killed by T-FEE-13.
+-- Python variants (tests/test_mutants.py): 06.
+mut_06 : Script ()
+mut_06 = do
+  Fee.t_fee_13_interestThatRefillsASeniorLossPaysNoFee
+
+-- | 7. a covered loss stays on the mark. Killed by T-FEE-12.
+-- Python variants (tests/test_mutants.py): 07.
+mut_07 : Script ()
+mut_07 = do
+  Fee.t_fee_12_aCoveredLossNeitherPaysNorCostsTheCurator
+
+-- | 8. the mark falls with the vault. Killed by T-FEE-14.
+-- Python variants (tests/test_mutants.py): 08.
+mut_08 : Script ()
+mut_08 = do
+  Fee.t_fee_14_noFeeWhileTheVaultIsBelowItsMark
+
+-- | 9. curator paid twice or double. Killed by T-FEE-06, T-FEE-17.
+-- Python variants (tests/test_mutants.py): 09a, 09b.
+mut_09 : Script ()
+mut_09 = do
+  Fee.t_fee_06_theCuratorEarnsTenPercentOfInterest
+  Fee.t_fee_17_testFuzz_theCuratorTakesExactlyItsShare
+
+-- | 10. deposits counted as income. Killed by T-FEE-08.
+-- Python variants (tests/test_mutants.py): 10.
+mut_10 : Script ()
+mut_10 = do
+  Fee.t_fee_08_aDepositIsNotAGain
+
+-- | 11. withdrawals not taken off the mark. Killed by T-FEE-10.
+-- Python variants (tests/test_mutants.py): 11.
+mut_11 : Script ()
+mut_11 = do
+  Fee.t_fee_10_aWithdrawalIsNotALoss
+
+-- | 12. quoted or deposit price ignores the fee. Killed by T-FEE-07, T-FEE-09.
+-- Python variants (tests/test_mutants.py): 12a, 12b.
+mut_12 : Script ()
+mut_12 = do
+  Fee.t_fee_07_quotedPricesAreAlreadyNetOfTheFee
+  Fee.t_fee_09_aNewDepositorNeitherPaysNorSharesPastInterest
+
+-- | 13. last lender leaves the fee behind. Killed by T-FEE-11.
+-- Python variants (tests/test_mutants.py): 13.
+mut_13 : Script ()
+mut_13 = do
+  Fee.t_fee_11_theLastLenderOutCannotLeaveTheFeeBehind
+
+-- | 14. seniors earn without limit. Killed by T-FLY-06, T-INV-04.
+-- Python variants (tests/test_mutants.py): 14.
+mut_14 : Script ()
+mut_14 = do
+  Fly.t_fly_06_seniorsNeverOutrunTheirYield
+  Inv.t_inv_04_seniorsStopAtTheirHurdle
+
+-- | 15. the curator's fee comes out of the seniors' yield. Killed by T-FEE-06, T-FLY-01.
+-- Python variants (tests/test_mutants.py): 15.
+mut_15 : Script ()
+mut_15 = do
+  Fee.t_fee_06_theCuratorEarnsTenPercentOfInterest
+  Fly.t_fly_01_theModelsBaseCase
+
+-- | 16. losses never reach first-loss. Killed by T-LEND-10, T-FLY-10.
+-- Python variants (tests/test_mutants.py): 16.
+mut_16 : Script ()
+mut_16 = do
+  Lend.t_lend_10_crash_firstLossProtectsSeniorDepositors
+  Fly.t_fly_10_aLossLandsTheMomentTheMarketRecordsIt
+
+-- | 17. the excess vanishes. Killed by T-INV-01, T-FLY-01.
+-- Python variants (tests/test_mutants.py): 17.
+mut_17 : Script ()
+mut_17 = do
+  Inv.t_inv_01_theTranchesAddUpToThePool
+  Fly.t_fly_01_theModelsBaseCase
+
+-- | 18. senior value includes first-loss money. Killed by T-FLY-05, T-FLY-07.
+-- Python variants (tests/test_mutants.py): 18a, 18b.
+mut_18 : Script ()
+mut_18 = do
+  Fly.t_fly_05_firstLossMoneyIsLentAndTheTrancheHoldsNone
+  Fly.t_fly_07_firstLossEarnsNothingBelowTheHurdle
+
+-- | 19. the hurdle never rises. Killed by T-FLY-08, T-FLY-09.
+-- Python variants (tests/test_mutants.py): 19.
+mut_19 : Script ()
+mut_19 = do
+  Fly.t_fly_08_aThinYearIsMadeUpBeforeFirstLossEarns
+  Fly.t_fly_09_settledEarningsAreFinalAndUnsettledOnesAreNot
+
+-- | 20. settling loses the yield or counts days twice. Killed by T-FLY-09, T-INV-02.
+-- Python variants (tests/test_mutants.py): 20a, 20b.
+mut_20 : Script ()
+mut_20 = do
+  Fly.t_fly_09_settledEarningsAreFinalAndUnsettledOnesAreNot
+  Inv.t_inv_02_settlingMovesNoOnesMoney
+
+-- | 21. dust stays owed to nobody. Killed by T-FLY-26.
+-- Python variants (tests/test_mutants.py): 21.
+mut_21 : Script ()
+mut_21 = do
+  Fly.t_fly_26_dustLeftByTheLastHolderCollectsNothing
+
+-- | 22. the hurdle ignores interest kept by seniors. Killed by T-FLY-24.
+-- Python variants (tests/test_mutants.py): 22.
+mut_22 : Script ()
+mut_22 = do
+  Fly.t_fly_24_interestEarnedWithNoFirstLossStaysWithSeniors
+
+-- | 23. the next senior inherits an old hurdle. Killed by T-FLY-29.
+-- Python variants (tests/test_mutants.py): 23.
+mut_23 : Script ()
+mut_23 = do
+  Fly.t_fly_29_theNextSeniorAfterTheLastOneLeftStartsClean
+
+-- | 24. a deposit skips settlement. Killed by T-FEE-09, T-FLY-23.
+-- Python variants (tests/test_mutants.py): 24.
+mut_24 : Script ()
+mut_24 = do
+  Fee.t_fee_09_aNewDepositorNeitherPaysNorSharesPastInterest
+  Fly.t_fly_23_aLateFirstLossInvestorCannotCatchPastEarnings
+
+-- | 25. a late investor catches past earnings. Killed by T-FLY-23.
+-- Python variants (tests/test_mutants.py): 25.
+mut_25 : Script ()
+mut_25 = do
+  Fly.t_fly_23_aLateFirstLossInvestorCannotCatchPastEarnings
+
+-- | 26. anyone can draw or book first-loss capital. Killed by T-LEND-17, T-FLY-38.
+-- Python variants (tests/test_mutants.py): 26a, 26b.
+mut_26 : Script ()
+mut_26 = do
+  Lend.t_lend_17_onlyTheTrancheCanMoveFirstLossMoney
+  Fly.t_fly_38_onlyLabsCanMoveItsCoInvestment
+
+-- | 27. first-loss exit not recorded, stays on the mark, or raises no cash. Killed by T-FLY-27, T-FLY-28.
+-- Python variants (tests/test_mutants.py): 27a, 27b, 27c, 27d, 27e.
+mut_27 : Script ()
+mut_27 = do
+  Fly.t_fly_27_firstLossWaitsForLiquidityLikeAnyLender
+  Fly.t_fly_28_firstLossGetsItsEarningsOutOnceLoansAreRepaid
+
+-- | 28. first-loss can leave ahead of a loss. Killed by T-FLY-11.
+-- Python variants (tests/test_mutants.py): 28.
+mut_28 : Script ()
+mut_28 = do
+  Fly.t_fly_11_firstLossCannotRunAheadOfALoss
+
+-- | 29. a shortfall follows new first-loss money. Killed by T-FLY-14.
+-- Python variants (tests/test_mutants.py): 29.
+mut_29 : Script ()
+mut_29 = do
+  Fly.t_fly_14_newFirstLossMoneyDoesNotInheritAnOldLoss
+
+-- | 30. the tranche or treasury can be rebound. Killed by T-FEE-27, T-FLY-32.
+-- Python variants (tests/test_mutants.py): 30a, 30b.
+mut_30 : Script ()
+mut_30 = do
+  Fee.t_fee_27_theTreasuryCanOnlyBeBoundOnce
+  Fly.t_fly_32_theTrancheCanOnlyBeBoundOnce
+
+-- | 31. anyone can lend or pull the pool. Killed by T-LEND-15.
+-- Python variants (tests/test_mutants.py): 31a, 31b.
+mut_31 : Script ()
+mut_31 = do
+  Lend.t_lend_15_onlyTheCuratorMovesMoneyToAndFromTheMarket
+
+-- | 32. anyone can burn valuable shares. Killed by T-FLY-16.
+-- Python variants (tests/test_mutants.py): 32.
+mut_32 : Script ()
+mut_32 = do
+  Fly.t_fly_16_sharesWithValueCannotBeCleared
+
+-- | 33. clearing moves a loss onto seniors. Killed by T-FLY-17.
+-- Python variants (tests/test_mutants.py): 33.
+mut_33 : Script ()
+mut_33 = do
+  Fly.t_fly_17_clearingCannotMoveALossBackOntoSeniors
+
+-- | 34. any senior yield accepted. Killed by T-FLY-34.
+-- Python variants (tests/test_mutants.py): 34.
+mut_34 : Script ()
+mut_34 = do
+  Fly.t_fly_34_aSeniorYieldOutsideTheRangeIsRefused
+
+-- | 35. fee recipient can block depositors. Killed by T-FEE-15.
+-- Python variants (tests/test_mutants.py): 35.
+mut_35 : Script ()
+mut_35 = do
+  Fee.t_fee_15_aFeeRecipientOffTheAllowListCannotBlockDepositors
+
+-- | 36. licence paid repeatedly. Killed by T-FEE-21, T-FEE-22.
+-- Python variants (tests/test_mutants.py): 36.
+mut_36 : Script ()
+mut_36 = do
+  Fee.t_fee_21_anyoneCanTriggerTheLicencePayment
+  Fee.t_fee_22_theLicencePaysWhatCashAllowsAndTheRestStaysDue
+
+-- | 37. Labs withdraws or co-invests ahead of the licence. Killed by T-FEE-23, T-FLY-37.
+-- Python variants (tests/test_mutants.py): 37a, 37b, 37c.
+mut_37 : Script ()
+mut_37 = do
+  Fee.t_fee_23_labsCannotTakeMoneyOutAheadOfTheLicence
+  Fly.t_fly_37_labsCannotCoInvestAheadOfTheLicence
+
+-- | 38. anyone moves Labs' money. Killed by T-FEE-25, T-FLY-38.
+-- Python variants (tests/test_mutants.py): 38a, 38b, 38c.
+mut_38 : Script ()
+mut_38 = do
+  Fee.t_fee_25_onlyLabsAdminCanWithdraw
+  Fly.t_fly_38_onlyLabsCanMoveItsCoInvestment
+
+-- | 39. healthy positions liquidatable. Killed by T-LEND-06.
+-- Python variants (tests/test_mutants.py): 39.
+mut_39 : Script ()
+mut_39 = do
+  Lend.t_lend_06_healthyPositionCannotBeLiquidated
+
+-- | 40. stale prices accepted. Killed by T-LEND-07, T-ORA-08.
+-- Python variants (tests/test_mutants.py): 40.
+mut_40 : Script ()
+mut_40 = do
+  Lend.t_lend_07_borrowFailsClosedOnStaleOracle
+  Ora.t_ora_08_adapterFailsClosedWhenStale
+
+-- | 41. frozen wallets stay eligible. Killed by T-KYC-04, T-LEND-16.
+-- Python variants (tests/test_mutants.py): 41.
+mut_41 : Script ()
+mut_41 = do
+  Kyc.t_kyc_04_frozenAfterIntentRejectedAtBatchTime
+  Bat.t_batch_08_lenientRejectsOneItem
+  Kyc.t_kyc_x1_frozenPartyCannotReceive
+  Lend.t_lend_16_vaultSharesAreRestricted
+
+-- | Daml-only (no EVM mutant): anyone can bind the tranche. Daml's controller rule makes
+-- the binding a governance act; witness T-FLY-33.
+mut_x1_anyoneCanBindTheTranche : Script ()
+mut_x1_anyoneCanBindTheTranche = do
+  Fly.t_fly_33_onlyTheAdminCanBindTheTranche

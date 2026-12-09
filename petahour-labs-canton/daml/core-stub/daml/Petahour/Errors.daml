@@ -1,0 +1,44 @@
+-- | Structured failures for the Petahour core stub.
+--
+-- Canton concept: Daml 3.x deprecates exceptions in favour of `failWithStatus`, which
+-- aborts the transaction with a `FailureStatus` (error id, category, message, metadata).
+-- The participant returns it to the client as a gRPC / JSON API error whose category tells
+-- the client whether a retry can help (`invalidArgument` = never, `failedPrecondition` =
+-- only after the ledger state changes).
+--
+-- The core stub raises the same `labs/<Name>` ids as Labs (BUILD_SPEC b.2 and b.4) so that
+-- the Python client has ONE error map. This tiny module exists because the stub cannot
+-- depend on `petahour-labs-core` (Labs depends on the stub, not the other way round);
+-- `Labs.Errors` is the full table.
+module Petahour.Errors
+  ( labsStatus
+  , failLabs
+  , failLabsM
+  , requireLabs
+  ) where
+
+import DA.Fail
+import qualified DA.TextMap as TextMap
+
+-- | Build the `FailureStatus` for `labs/<name>`. The message is the short name (as in the
+-- spec); numeric details go into `meta` as decimal text.
+labsStatus : Text -> FailureCategory -> [(Text, Text)] -> FailureStatus
+labsStatus name cat meta = FailureStatus with
+  errorId = "labs/" <> name
+  category = cat
+  message = name
+  meta = TextMap.fromList meta
+
+-- | Pure failure. Only use it in a position that is evaluated lazily (an if/case branch
+-- or a guard): Daml is strict, so `when c (failLabs ...)` would fail even when `c` is
+-- False. Inside `Update`, use `failLabsM` / `requireLabs`.
+failLabs : Text -> FailureCategory -> [(Text, Text)] -> a
+failLabs name cat meta = failWithStatusPure (labsStatus name cat meta)
+
+-- | Monadic failure; safe to pass to `when` / `unless` because the action is deferred.
+failLabsM : ActionFailWithStatus m => Text -> FailureCategory -> [(Text, Text)] -> m a
+failLabsM name cat meta = failWithStatus (labsStatus name cat meta)
+
+-- | `requireLabs ok name cat meta` fails with `labs/<name>` unless `ok`.
+requireLabs : ActionFailWithStatus m => Bool -> Text -> FailureCategory -> [(Text, Text)] -> m ()
+requireLabs ok name cat meta = if ok then pure () else failWithStatus (labsStatus name cat meta)

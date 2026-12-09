@@ -1,0 +1,561 @@
+-- | T-FEE (BUILD_SPEC c, LabsFeesTest): the three Labs fee streams, on pure state.
+--
+--   * origination: 50 bps of loan GROWTH, paid out of the amount drawn into the treasury book;
+--   * curator fee: 10% of senior gains above a high-water mark, minted as senior shares at settle;
+--   * licence: 10 bps a year of the average loan balance (`loanSeconds`), owed to Petahour and
+--     paid from treasury cash before Labs can take anything out.
+--
+-- Fixture F-LEND throughout (see `Test.PoolPure`). Tolerances are the Solidity test's own.
+--
+-- The two structural rows run on the LEDGER (section at the end of this module, E1.4b):
+-- T-FEE-27 (one TreasuryLedger per pool, immutable treasury) and T-FEE-29 (Petahour is
+-- never a signatory or controller of a Labs template: an ACS scan). The `HkPayLicence`
+-- half of T-FEE-21 (batcher housekeeping) is the `None`-requester call below, and on the
+-- ledger it is part of the T-FEE-27/29 history.
+module Test.Fees where
+
+import Daml.Script
+import DA.Foldable (forA_)
+import DA.List (sort)
+
+import Labs.Math
+import Labs.Pool.Config
+import Labs.Pool.Logic
+import Test.PoolPure
+
+-- ledger-level rows (T-FEE-27, T-FEE-29)
+import Labs.Governance (BatcherDelegation, MonitorDelegation, OpsAction(..), OpsResult(..), OpsRules, OpsVote)
+import Labs.Liquidation (LiquidationOpportunity, StandingBid)
+import Labs.Membership (ComplianceDelegation, FreezeList, LabsMember, ScreeningResult)
+import Labs.Oracle (OracleConfig)
+import Labs.Pool.Holding (HoldingTransferOffer, TrancheHolding)
+import Labs.Pool.Intent (IntentFactory, IntentOp(..), PoolIntent)
+import Labs.Pool.Ledger (BatchItem(ItemHousekeeping), Housekeeping(HkPayLicence), PoolLedger(..), TreasuryLedger(..), TreasuryLedger_Replace(..))
+import Labs.Pool.Position (LoanPosition)
+import Labs.Pool.Snapshot (CuratorFeeLedger, LicenceLedger(..), Licence_Replace(..), PoolSnapshot)
+import Labs.Receipts (BailmentRecord, CapacityRegistry, IssuerDelegation, PassportIndex, PledgedReceipt, ReceiptMintRequest, ReceiptTransferOffer, WarehouseReceipt)
+import Labs.Reserve (ReserveAttestation)
+import Labs.Types (BatchMode(..), Mode(..))
+import Petahour.Oracle (TcpiFeed, TcpiRound)
+import Petahour.Passport (AttestationState, ComputePassport, PodAttestation)
+import qualified Test.Setup as S
+
+-- ---------------------------------------------------------------------------------------
+-- origination fee
+-- ---------------------------------------------------------------------------------------
+
+t_fee_01_theBorrowerPaysOriginationOutOfTheAmountDrawn : Script ()
+t_fee_01_theBorrowerPaysOriginationOutOfTheAmountDrawn = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  assertAtoms "borrower receives 995.00" (usd 995.0) (walletOf sim1 cast.borrower1)
+  assertAtoms "treasury cash 5.00" (usd 5.0) sim1.state.treasury.cash
+  assertNear "still owes the full amount" 1.0 (usd 1000.0) (debt sim1 cast.borrower1)
+
+t_fee_02_originationComesFromTheBorrowerNotTheLenders : Script ()
+t_fee_02_originationComesFromTheBorrowerNotTheLenders = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  assertAtoms "senior tranche unchanged" (totalAssets sim) (totalAssets sim1)
+  assertAtoms "vault supply assets unchanged"
+    (vaultSupplyAssets sim.params sim.state.market sim.now)
+    (vaultSupplyAssets sim1.params sim1.state.market sim1.now)
+
+t_fee_03_rollingALoanPaysNoSecondFee : Script ()
+t_fee_03_rollingALoanPaysNoSecondFee = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  sim2 <- ok_ "repay all" (repayAll cast.borrower1 sim1)
+  (sim3, plan) <- ok "borrow again" (borrow cast.borrower1 1000.0 sim2)
+  assertAtoms "second fee" 0.0 plan.fee
+  assertAtoms "treasury cash" (usd 5.0) sim3.state.treasury.cash
+
+t_fee_04_onlyGrowthInTheLoanPaysOrigination : Script ()
+t_fee_04_onlyGrowthInTheLoanPaysOrigination = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  sim2 <- ok_ "repay all" (repayAll cast.borrower1 sim1)
+  (sim3, plan) <- ok "borrow 1,200" (borrow cast.borrower1 1200.0 sim2)
+  assertNear "fee on the 200 of growth" 1.0 (usd 1.0) plan.fee
+  assertNear "treasury cash" 1.0 (usd 6.0) sim3.state.treasury.cash
+
+t_fee_05_anOriginationFeeAboveTheCapIsRefused : Script ()
+t_fee_05_anOriginationFeeAboveTheCapIsRefused = do
+  _ <- rejected "InvalidFee" (validatePoolParams (defaultParams with originationFeeBps = 501))
+  check "500 is allowed" (validatePoolParams (defaultParams with originationFeeBps = 500) == Right ())
+  pure ()
+
+-- ---------------------------------------------------------------------------------------
+-- curator fee
+-- ---------------------------------------------------------------------------------------
+
+-- | 12% on 1,000 for a year = 120 of interest: the curator gets 12.00 and the lender 10,108.
+t_fee_06_theCuratorEarnsTenPercentOfInterest : Script ()
+t_fee_06_theCuratorEarnsTenPercentOfInterest = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  sim2 <- ok_ "settle" (settleNow (warp (365 * day) sim1))
+  assertNear "curator 12.00" 2.0 (usd 12.0) (curatorVal sim2)
+  assertNear "lender 10,108" 2.0 (usd 10108.0) (seniorValue sim2 cast.senior1)
+
+t_fee_07_quotedPricesAreAlreadyNetOfTheFee : Script ()
+t_fee_07_quotedPricesAreAlreadyNetOfTheFee = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  let sim2 = warp (365 * day) sim1
+      quoted = seniorValue sim2 cast.senior1
+  sim3 <- ok_ "settle" (settleNow sim2)
+  assertNear "quoted == realised" 1.0 quoted (seniorValue sim3 cast.senior1)
+  assertNear "quoted 10,108" 2.0 (usd 10108.0) quoted
+  -- and a redeem of everything right after settling pays the quoted value
+  (_, plan) <- ok "redeem all" (seniorRedeemAll cast.senior1 sim3)
+  assertNear "redeemed" 1.0 quoted plan.payout
+
+t_fee_08_aDepositIsNotAGain : Script ()
+t_fee_08_aDepositIsNotAGain = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "deposit 5,000" (seniorDeposit cast.junior1 5000.0 sim)
+  -- the mark is pool-wide: 10,000 senior + 2,000 first-loss + the new 5,000
+  assertAtoms "highWater raised by the amount" (sim.state.vault.highWater + usd 5000.0) sim1.state.vault.highWater
+  assertAtoms "highWater" (usd 17000.0) sim1.state.vault.highWater
+  sim2 <- ok_ "settle" (settleNow sim1)
+  assertAtoms "no fee shares" 0.0 sim2.state.vault.curatorFeeShares
+
+t_fee_09_aNewDepositorNeitherPaysNorSharesPastInterest : Script ()
+t_fee_09_aNewDepositorNeitherPaysNorSharesPastInterest = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  sim2 <- ok_ "late deposit" (seniorDeposit cast.junior1 1000.0 (warp (365 * day) sim1))
+  assertNear "late depositor's value" 2.0 (usd 1000.0) (seniorValue sim2 cast.junior1)
+  assertNear "earlier holder keeps the interest" 3.0 (usd 10108.0) (seniorValue sim2 cast.senior1)
+
+-- | Withdraw 1,000 at half a year (60 of interest: fee 6.00), settle at a year (12% on the
+-- 1,060 owed for half a year = 63.6: fee 6.36, plus 0.0379 earned by the first fee shares).
+t_fee_10_aWithdrawalIsNotALoss : Script ()
+t_fee_10_aWithdrawalIsNotALoss = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  let half = warpTo 15768000 sim1
+  sim2 <- ok_ "withdraw 1,000" (seniorWithdraw cast.senior1 1000.0 half)
+  assertNear "fee at half a year" 3.0 (usd 6.0) (curatorVal sim2)
+  check "the withdrawal lowered the mark"
+    (sim2.state.vault.highWater < half.state.vault.highWater)
+  sim3 <- ok_ "settle" (settleNow (warpTo (365 * day) sim2))
+  assertNear "curator 12,397,906" 5.0 12397906.0 (curatorVal sim3)
+
+t_fee_11_theLastLenderOutCannotLeaveTheFeeBehind : Script ()
+t_fee_11_theLastLenderOutCannotLeaveTheFeeBehind = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  sim2 <- ok_ "repay all" (repayAll cast.borrower1 (warp (365 * day) sim1))
+  (sim3, plan) <- ok "lender redeems everything" (seniorRedeemAll cast.senior1 sim2)
+  assertNear "curator keeps 12.00" 3.0 (usd 12.0) (curatorVal sim3)
+  assertNear "lender cash 10,108" 3.0 (usd 10108.0) plan.payout
+  -- the fee is still collectable as cash
+  let feeShares = sim3.state.vault.curatorFeeShares
+  sim4 <- ok_ "collect" (act sim3 cast.treasury (PCollectCuratorFees feeShares))
+  assertNear "collected" 3.0 (usd 12.0) (sim4.state.treasury.cash - sim3.state.treasury.cash)
+
+-- | Solidity `_crash`: an emergency print at 40% of P0, then seize everything.
+crash : Sim -> Script Sim
+crash sim =
+  ok_ "crash" (actOn (publish (3.68 * 0.4) True sim) (Some sim.cast.liquidator) sim.cast.borrower1
+                 (PLiquidate (positionOf sim sim.cast.borrower1).collateral (usd 3000.0)))
+
+t_fee_12_aCoveredLossNeitherPaysNorCostsTheCurator : Script ()
+t_fee_12_aCoveredLossNeitherPaysNorCostsTheCurator = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1932.0 sim)
+  let sim2 = warp (30 * day) sim1
+      interest = totalAssets sim2 - usd 10000.0
+  sim3 <- crash sim2
+  sim4 <- ok_ "settle" (settleNow sim3)
+  check "a real loss, taken by first-loss capital" (sim4.state.vault.badDebtCovered > usd 100.0)
+  assertNear "fee on interest only" 3.0 (floorDiv interest 10.0) (curatorVal sim4)
+  assertNear "lender" 3.0 (usd 10000.0 + interest - floorDiv interest 10.0) (seniorValue sim4 cast.senior1)
+
+-- | No first-loss capital: the crash lands on seniors and the mark stays at 10,000. Money
+-- that only refills the loss pays no fee; 100 above the mark pays 10.00.
+t_fee_13_interestThatRefillsASeniorLossPaysNoFee : Script ()
+t_fee_13_interestThatRefillsASeniorLossPaysNoFee = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1932.0 sim)
+  sim2 <- ok_ "junior redeems all" (flRedeemAll cast.junior1 sim1)
+  sim3 <- crash sim2
+  sim4 <- ok_ "settle" (settleNow sim3)
+  let mark = sim4.state.vault.highWater
+  assertAtoms "the loss does not lower the mark" (usd 10000.0) mark
+  let shortfall = mark - totalAssets sim4
+  sim5 <- ok_ "refill half" (act sim4 cast.anyone (PDonate (floorDiv shortfall 2.0)))
+  sim6 <- ok_ "settle" (settleNow sim5)
+  assertAtoms "still no fee" 0.0 sim6.state.vault.curatorFeeShares
+  sim7 <- ok_ "refill the rest + 100" (act sim6 cast.anyone (PDonate (floorDiv shortfall 2.0 + usd 100.0)))
+  sim8 <- ok_ "settle" (settleNow sim7)
+  assertNear "fee on the 100 above the mark" 3.0 (usd 10.0) (curatorVal sim8)
+
+t_fee_14_noFeeWhileTheVaultIsBelowItsMark : Script ()
+t_fee_14_noFeeWhileTheVaultIsBelowItsMark = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1932.0 sim)
+  sim2 <- ok_ "junior redeems all" (flRedeemAll cast.junior1 sim1)
+  sim3 <- crash sim2
+  sim4 <- ok_ "settle" (settleNow sim3)
+  check "pool below its mark" (totalAssets sim4 < sim4.state.vault.highWater)
+  sim5 <- ok_ "settle again" (settleNow (warp day sim4))
+  assertAtoms "no fee" 0.0 sim5.state.vault.curatorFeeShares
+  assertAtoms "mark unchanged" sim4.state.vault.highWater sim5.state.vault.highWater
+
+-- | The treasury (fee recipient) is not eligible: deposits, withdrawals and settles go on.
+t_fee_15_aFeeRecipientOffTheAllowListCannotBlockDepositors : Script ()
+t_fee_15_aFeeRecipientOffTheAllowListCannotBlockDepositors = do
+  cast <- allocateCast
+  sim0 <- fLend cast defaultParams
+  let sim = sim0 with frozen = cast.treasury :: sim0.frozen
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  sim2 <- ok_ "withdraw 100" (seniorWithdraw cast.senior1 100.0 (warp (365 * day) sim1))
+  check "fee shares minted to the treasury book" (sim2.state.vault.curatorFeeShares > 0.0)
+  sim3 <- ok_ "deposit" (seniorDeposit cast.senior2 100.0 sim2)
+  _ <- ok_ "settle" (settleNow sim3)
+  pure ()
+
+t_fee_16_aCuratorFeeAboveTheCapIsRefused : Script ()
+t_fee_16_aCuratorFeeAboveTheCapIsRefused = do
+  _ <- rejected "InvalidFee" (validatePoolParams (defaultParams with curatorFeeBps = 5001))
+  check "5,000 is allowed" (validatePoolParams (defaultParams with curatorFeeBps = 5000) == Right ())
+
+-- | One frozen fuzz case: inputs and the Python reference's results (atoms).
+data FeeCase = FeeCase with
+    loan : Int
+    elapsed : Int
+    gain : Int          -- ^ vault supply assets - 12,000 (before settle)
+    curator : Int       -- ^ curator value after settle
+    lenderValue : Int   -- ^ senior1 value after settle
+    senior : Int        -- ^ waterfall senior after settle
+  deriving (Eq, Show)
+
+-- | The first 20 cases of the Python reference's `testFuzz_theCuratorTakesExactlyItsShare`
+-- (seed SEED + 17; loan in [1, 1,900], elapsed in [1 h, 730 d]), frozen with its results.
+fee17Cases : [FeeCase]
+fee17Cases =
+  [
+     FeeCase 246906055 26355892 24761906 2476189 10022285715 10024761906
+  , FeeCase 1840067056 50903465 356414721 35641471 10320773248 10356414721
+  , FeeCase 1061220412 40397038 163128466 16312845 10146815619 10163128466
+  , FeeCase 1109697360 18505447 78140964 7814095 10070326867 10078140964
+  , FeeCase 67002632 21001953 5354588 535457 10004819129 10005354588
+  , FeeCase 1843878830 45697048 320623360 32062335 10288561023 10320623360
+  , FeeCase 1593545167 34770433 210838109 21083809 10189754298 10210838109
+  , FeeCase 365474845 255749 355668 35565 10000320101 10000355668
+  , FeeCase 1207953840 58172364 267387862 26738785 10240649075 10267387862
+  , FeeCase 1031541 13767083 54037 5402 10000048633 10000054037
+  , FeeCase 178264021 58373642 39596346 3959633 10035636711 10039596346
+  , FeeCase 496567321 48438913 91526563 9152655 10082373906 10091526563
+  , FeeCase 1502264263 20529497 117354373 11735436 10105618935 10117354373
+  , FeeCase 653135958 33765688 83917750 8391774 10075525974 10083917750
+  , FeeCase 438310915 53668889 89511642 8951163 10080560477 10089511642
+  , FeeCase 1372632737 40256146 210262190 21026218 10189235970 10210262190
+  , FeeCase 1180687567 15587896 70032095 7003208 10063028885 10070032095
+  , FeeCase 1588844481 9044924 54684084 5468407 10049215675 10054684084
+  , FeeCase 940027607 21573972 77169440 7716943 10069452495 10077169440
+  , FeeCase 270691140 44247607 45576236 4557622 10041018612 10045576236
+  ]
+
+-- | Every case: the curator gets gain / 10 within 3 atoms, curator + lender == senior
+-- within 3, the tranches add up exactly, and every number equals the Python reference.
+t_fee_17_testFuzz_theCuratorTakesExactlyItsShare : Script ()
+t_fee_17_testFuzz_theCuratorTakesExactlyItsShare = do
+  cast <- allocateCast
+  base <- fLend cast defaultParams
+  forA_ fee17Cases \c -> do
+    sim1 <- ok_ "borrow" (borrowAtoms cast.borrower1 (intToAtom c.loan) base)
+    let sim2 = warp c.elapsed sim1
+        gain = vaultSupplyAssets sim2.params sim2.state.market sim2.now - usd 12000.0
+    sim3 <- ok_ "settle" (settleNow sim2)
+    let w = wf sim3
+        cur = curatorVal sim3
+        len = seniorValue sim3 cast.senior1
+    assertAtoms "gain == Python" (intToAtom c.gain) gain
+    assertAtoms "curator == Python" (intToAtom c.curator) cur
+    assertAtoms "lender == Python" (intToAtom c.lenderValue) len
+    assertAtoms "senior == Python" (intToAtom c.senior) w.senior
+    assertNear "curator takes gain / 10" 3.0 (floorDiv gain 10.0) cur
+    assertNear "no value appears" 3.0 w.senior (cur + len)
+    assertAtoms "tranches add up" w.pool (w.senior + w.firstLoss)
+
+-- ---------------------------------------------------------------------------------------
+-- licence
+-- ---------------------------------------------------------------------------------------
+
+t_fee_18_theLicenceIsTenBasisPointsOfAverageLoans : Script ()
+t_fee_18_theLicenceIsTenBasisPointsOfAverageLoans = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  assertAtoms "licence due 1.00" (usd 1.0) (due (warp (365 * day) sim1))
+
+-- | 73 d on 1,000 is 0.20; idle time adds nothing; 73 d on 1,500 adds 0.30.
+t_fee_19_theLicenceFollowsTheBalanceOverTime : Script ()
+t_fee_19_theLicenceFollowsTheBalanceOverTime = do
+  cast <- allocateCast
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  sim2 <- ok_ "repay all" (repayAll cast.borrower1 (warpTo (73 * day) sim1))
+  let sim3 = warpTo (146 * day) sim2
+  assertAtoms "0.20 exactly" 200000.0 (due sim3)
+  -- the oracle has gone stale in the meantime
+  sim4 <- ok_ "borrow 1,500" (borrow cast.borrower1 1500.0 (publish 3.68 False sim3))
+  assertNear "0.50" 1.0 500000.0 (due (warpTo (219 * day) sim4))
+
+-- | A year on 1,000: due 1.00, the treasury holds the 5.00 origination fee.
+licenceYear : Cast -> Int -> Script Sim
+licenceYear cast years = do
+  sim <- fLend cast defaultParams
+  sim1 <- ok_ "borrow" (borrow cast.borrower1 1000.0 sim)
+  pure (warp (years * 365 * day) sim1)
+
+t_fee_20_payingTheLicenceSendsCashToPetahour : Script ()
+t_fee_20_payingTheLicenceSendsCashToPetahour = do
+  cast <- allocateCast
+  sim <- licenceYear cast 1
+  (sim1, plan) <- ok "pay licence" (act sim cast.anyone PPayLicence)
+  assertAtoms "paid" (usd 1.0) plan.licencePaid
+  assertAtoms "petahour receives it" (usd 1.0) (walletOf sim1 cast.petahour)
+  assertAtoms "due" 0.0 (due sim1)
+  assertAtoms "licencePaid" (usd 1.0) sim1.state.treasury.licencePaid
+  assertAtoms "treasury cash" (usd 4.0) sim1.state.treasury.cash
+  (sim2, plan2) <- ok "pay again" (act sim1 cast.anyone PPayLicence)
+  assertAtoms "not paid twice" 0.0 plan2.licencePaid
+  assertAtoms "petahour unchanged" (usd 1.0) (walletOf sim2 cast.petahour)
+
+t_fee_21_anyoneCanTriggerTheLicencePayment : Script ()
+t_fee_21_anyoneCanTriggerTheLicencePayment = do
+  cast <- allocateCast
+  sim <- licenceYear cast 1
+  (_, plan) <- ok "outsider pays" (act sim cast.outsider PPayLicence)
+  assertAtoms "an ineligible party can trigger it" (usd 1.0) plan.licencePaid
+  -- housekeeping (no requester), as the batcher's HkPayLicence
+  (sim2, plan2) <- ok "housekeeping" (hk sim PPayLicence)
+  assertAtoms "housekeeping pays" (usd 1.0) plan2.licencePaid
+  (_, plan3) <- ok "second call" (hk sim2 PPayLicence)
+  assertAtoms "second call pays 0" 0.0 plan3.licencePaid
+
+t_fee_22_theLicencePaysWhatCashAllowsAndTheRestStaysDue : Script ()
+t_fee_22_theLicencePaysWhatCashAllowsAndTheRestStaysDue = do
+  cast <- allocateCast
+  sim <- licenceYear cast 6
+  assertAtoms "6.00 due" (usd 6.0) (due sim)
+  (sim1, plan) <- ok "pay" (act sim cast.anyone PPayLicence)
+  assertAtoms "pays the 5.00 of cash" (usd 5.0) plan.licencePaid
+  assertAtoms "1.00 stays due" (usd 1.0) (due sim1)
+  assertAtoms "cash 0" 0.0 sim1.state.treasury.cash
+
+t_fee_23_labsCannotTakeMoneyOutAheadOfTheLicence : Script ()
+t_fee_23_labsCannotTakeMoneyOutAheadOfTheLicence = do
+  cast <- allocateCast
+  sim <- licenceYear cast 6
+  rej <- rejected "LicenceUnpaid" (act sim cast.treasury (PTreasuryWithdraw 1.0))
+  assertRejMeta rej [("due", "1000000")]
+  -- the same after an explicit payment
+  sim1 <- ok_ "pay" (act sim cast.anyone PPayLicence)
+  rej2 <- rejected "LicenceUnpaid" (act sim1 cast.treasury (PTreasuryWithdraw 1.0))
+  assertRejMeta rej2 [("due", "1000000")]
+
+t_fee_24_aWithdrawalPaysTheLicenceFirst : Script ()
+t_fee_24_aWithdrawalPaysTheLicenceFirst = do
+  cast <- allocateCast
+  sim <- licenceYear cast 1
+  (sim1, plan) <- ok "treasury withdraws 4.00" (act sim cast.treasury (PTreasuryWithdraw (usd 4.0)))
+  assertAtoms "petahour +1.00 first" (usd 1.0) (walletOf sim1 cast.petahour)
+  assertAtoms "licence paid in the same step" (usd 1.0) plan.licencePaid
+  assertAtoms "treasury receives 4.00" (usd 4.0) (walletOf sim1 cast.treasury)
+  assertAtoms "book empty" 0.0 sim1.state.treasury.cash
+
+t_fee_25_onlyLabsAdminCanWithdraw : Script ()
+t_fee_25_onlyLabsAdminCanWithdraw = do
+  cast <- allocateCast
+  sim <- licenceYear cast 0
+  _ <- rejected "NotTreasury" (act sim cast.senior1 (PTreasuryWithdraw 1.0))
+  _ <- rejected "NotTreasury" (act sim cast.curator (PTreasuryWithdraw 1.0))
+  _ <- ok "the treasury can" (act sim cast.treasury (PTreasuryWithdraw 1.0))
+  pure ()
+
+t_fee_26_curatorSharesTurnIntoCashForTheTreasury : Script ()
+t_fee_26_curatorSharesTurnIntoCashForTheTreasury = do
+  cast <- allocateCast
+  sim <- licenceYear cast 1
+  sim1 <- ok_ "settle" (settleNow sim)
+  let cash = sim1.state.treasury.cash
+      shares = sim1.state.vault.curatorFeeShares
+  sim2 <- ok_ "collect" (act sim1 cast.treasury (PCollectCuratorFees shares))
+  assertNear "cash + 12.00" 2.0 (cash + usd 12.0) sim2.state.treasury.cash
+  assertAtoms "fee shares spent" 0.0 sim2.state.vault.curatorFeeShares
+  _ <- rejected "ExceededMaxRedeem" (act sim2 cast.treasury (PCollectCuratorFees 1.0))
+  pure ()
+
+t_fee_28_aLicenceAboveTheCapIsRefused : Script ()
+t_fee_28_aLicenceAboveTheCapIsRefused = do
+  _ <- rejected "InvalidLicence" (validatePoolParams (defaultParams with licenceBps = 101))
+  check "100 is allowed" (validatePoolParams (defaultParams with licenceBps = 100) == Right ())
+
+-- ---------------------------------------------------------------------------------------
+-- Ledger-level rows (E1.4b): one treasury book per pool, and no role between the entities
+-- ---------------------------------------------------------------------------------------
+
+-- | A ledger history of at least ten batches on the default pool, including every fee
+-- stream: F-LEND (4 batches), a 1,000 borrow (origination), a day, a settle (curator fee,
+-- licence accrual), the batcher's licence housekeeping (`HkPayLicence`: Petahour is paid
+-- from treasury cash), a repay, a senior2 deposit and two more settles.
+tenBatchWorld : Script S.World
+tenBatchWorld = do
+  w <- S.setupWorld Parity S.defaultParams
+  S.fLendOn w S.defaultPoolId
+  _ <- S.single w w.borrower1 (OpBorrow "p1" 1000.0 10.0)
+  S.advance 86400
+  _ <- S.single w w.anyone OpSettle
+  args <- S.batchArgsIn w S.defaultPoolId Strict [ItemHousekeeping HkPayLicence]
+  _ <- S.expectOk "licence housekeeping" (S.tryBatchArgs w S.defaultPoolId args)
+  S.checkReserve w
+  _ <- S.single w w.borrower1 (OpRepay "p1" 1100.0)
+  _ <- S.single w w.anyone OpSettle
+  _ <- S.single w w.senior2 (OpSeniorDeposit 500.0)
+  _ <- S.single w w.anyone OpSettle
+  (_, l) <- S.ledgerOf w S.defaultPoolId
+  S.assertTrue "at least ten batches" (l.batchSeq >= 10)
+  pure w
+
+-- | T-FEE-27 (ledger): the treasury is bound once. After ten batches there is exactly one
+-- `TreasuryLedger` for the pool (each batch archives and re-creates it, never forks it),
+-- and the treasury party of the pool is fixed: `PoolConfig` has no choice at all (it is
+-- signed by labs-ops and never archived by a batch), and the only governance action that
+-- re-creates it, `UpdatePoolOps`, takes no treasury field: it changes the batch limits
+-- and nothing else (compile-time guarantee, checked here on the successor config).
+t_fee_27_theTreasuryCanOnlyBeBoundOnce : Script ()
+t_fee_27_theTreasuryCanOnlyBeBoundOnce = do
+  w <- tenBatchWorld
+  let pid = S.defaultPoolId
+  ts <- queryFilter @TreasuryLedger w.ops (\t -> t.poolId == pid)
+  S.assertEqual "exactly one TreasuryLedger for the pool" 1 (length ts)
+  (configCid, cfg) <- S.poolConfigOf w pid
+  S.assertEqual "the pool's treasury" w.treasury cfg.config.treasury
+  (ledgerCid, _) <- S.ledgerOf w pid
+  (factoryCid, _) <- S.factoryOf w pid
+  r <- S.opsVote w UpdatePoolOps with
+    configCid; maxItems = 50; maxPerRequester = 4; escapeGrace = cfg.config.escapeGrace; ledgerCid; factoryCid
+  newConfigCid <- case r of
+    PoolOpsUpdated {configCid = c} -> pure c
+    other -> abort ("unexpected " <> show other)
+  Some cfg' <- queryContractId w.ops newConfigCid
+  S.assertEqual "maxItems changed" 50 cfg'.config.maxItems
+  S.assertEqual "treasury unchanged" cfg.config.treasury cfg'.config.treasury
+  S.assertEqual "economic terms unchanged" (poolParamsOf cfg.config) (poolParamsOf cfg'.config)
+  ts' <- queryFilter @TreasuryLedger w.ops (\t -> t.poolId == pid)
+  S.assertEqual "still one TreasuryLedger" 1 (length ts')
+  -- the pool keeps working against the same treasury book
+  _ <- S.single w w.anyone OpSettle
+  [(_, t)] <- queryFilter @TreasuryLedger w.ops (\t -> t.poolId == pid)
+  S.assertEqual "the book belongs to the same treasury" w.treasury t.treasury
+
+-- | For every contract `p` sees: (template, is `p` a signatory, is `p` an observer).
+rolesOf : (HasSignatory t, HasObserver t) => Text -> Party -> [(ContractId t, t)] -> [(Text, Bool, Bool)]
+rolesOf name p = map (\(_, c) -> (name, p `elem` signatory c, p `elem` observer c))
+
+-- | The roles of `p` on every Labs template it can see (an ACS scan, one query per
+-- template of the labs package).
+labsRolesOf : Party -> Script [(Text, Bool, Bool)]
+labsRolesOf p = do
+  rs <- sequence
+    [ rolesOf "PoolLedger" p <$> query @PoolLedger p
+    , rolesOf "TreasuryLedger" p <$> query @TreasuryLedger p
+    , rolesOf "LicenceLedger" p <$> query @LicenceLedger p
+    , rolesOf "CuratorFeeLedger" p <$> query @CuratorFeeLedger p
+    , rolesOf "PoolSnapshot" p <$> query @PoolSnapshot p
+    , rolesOf "PoolConfig" p <$> query @PoolConfig p
+    , rolesOf "IntentFactory" p <$> query @IntentFactory p
+    , rolesOf "PoolIntent" p <$> query @PoolIntent p
+    , rolesOf "LoanPosition" p <$> query @LoanPosition p
+    , rolesOf "TrancheHolding" p <$> query @TrancheHolding p
+    , rolesOf "HoldingTransferOffer" p <$> query @HoldingTransferOffer p
+    , rolesOf "OpsRules" p <$> query @OpsRules p
+    , rolesOf "OpsVote" p <$> query @OpsVote p
+    , rolesOf "BatcherDelegation" p <$> query @BatcherDelegation p
+    , rolesOf "MonitorDelegation" p <$> query @MonitorDelegation p
+    , rolesOf "LiquidationOpportunity" p <$> query @LiquidationOpportunity p
+    , rolesOf "StandingBid" p <$> query @StandingBid p
+    , rolesOf "ReserveAttestation" p <$> query @ReserveAttestation p
+    , rolesOf "ScreeningResult" p <$> query @ScreeningResult p
+    , rolesOf "LabsMember" p <$> query @LabsMember p
+    , rolesOf "FreezeList" p <$> query @FreezeList p
+    , rolesOf "ComplianceDelegation" p <$> query @ComplianceDelegation p
+    , rolesOf "OracleConfig" p <$> query @OracleConfig p
+    , rolesOf "PassportIndex" p <$> query @PassportIndex p
+    , rolesOf "CapacityRegistry" p <$> query @CapacityRegistry p
+    , rolesOf "BailmentRecord" p <$> query @BailmentRecord p
+    , rolesOf "ReceiptMintRequest" p <$> query @ReceiptMintRequest p
+    , rolesOf "IssuerDelegation" p <$> query @IssuerDelegation p
+    , rolesOf "WarehouseReceipt" p <$> query @WarehouseReceipt p
+    , rolesOf "ReceiptTransferOffer" p <$> query @ReceiptTransferOffer p
+    , rolesOf "PledgedReceipt" p <$> query @PledgedReceipt p ]
+  pure (concat rs)
+
+-- | The roles of `p` on every Petahour core template it can see.
+coreRolesOf : Party -> Script [(Text, Bool, Bool)]
+coreRolesOf p = do
+  rs <- sequence
+    [ rolesOf "TcpiFeed" p <$> query @TcpiFeed p
+    , rolesOf "TcpiRound" p <$> query @TcpiRound p
+    , rolesOf "ComputePassport" p <$> query @ComputePassport p
+    , rolesOf "AttestationState" p <$> query @AttestationState p
+    , rolesOf "PodAttestation" p <$> query @PodAttestation p ]
+  pure (concat rs)
+
+-- | T-FEE-29 (ledger): fees create no role between the entities. After a history that
+-- accrues and PAYS the licence (batcher housekeeping), an ACS scan as Petahour finds it a
+-- signatory of no Labs contract and a stakeholder of exactly two kinds, both as a plain
+-- observer: `LicenceLedger` (what it is owed) and `TreasuryLedger` (whose cash pays it).
+-- It controls no choice on either (both `_Replace` choices are labs-ops's: exercising
+-- them as Petahour is an authorization failure). The other way round, every Labs party
+-- is only a READER of the Petahour core contracts (oracle feed and rounds, passports,
+-- attestations): never a signatory. (Petahour may still act as an ordinary requester,
+-- e.g. the licence ForceSweep escape of T-ESC-04; that is a user role open to anyone,
+-- not a role the fee creates.)
+t_fee_29_feesCreateNoRoleBetweenTheEntities : Script ()
+t_fee_29_feesCreateNoRoleBetweenTheEntities = do
+  w <- tenBatchWorld
+  paid <- S.cashOf w w.petahour
+  S.assertTrue "the licence was paid to Petahour" (paid > 0.0)
+  roles <- labsRolesOf w.petahour
+  S.assertTrue "Petahour sees Labs contracts" (not (null roles))
+  forA_ roles \(name, isSig, isObs) -> do
+    S.assertTrue ("Petahour is not a signatory of " <> name) (not isSig)
+    S.assertTrue ("Petahour is only an observer of " <> name) isObs
+    S.assertTrue ("Petahour sees only the licence and treasury books, not " <> name)
+      (name `elem` ["LicenceLedger", "TreasuryLedger"])
+  let kinds = S.dedup (map (\(n, _, _) -> n) roles)
+  S.assertEqual "both books are visible to Petahour" ["LicenceLedger", "TreasuryLedger"] (sort kinds)
+  -- no controller role: the books' only choices are labs-ops's
+  [(licenceCid, lic)] <- query @LicenceLedger w.petahour
+  S.expectAuthorizationFailure "Licence_Replace as Petahour" $
+    trySubmit w.petahour (exerciseCmd licenceCid Licence_Replace with next = lic)
+  [(treasuryCid, tl)] <- query @TreasuryLedger w.petahour
+  S.expectAuthorizationFailure "TreasuryLedger_Replace as Petahour" $
+    trySubmit w.petahour (exerciseCmd treasuryCid TreasuryLedger_Replace with state' = tl.state; cashCids' = tl.cashCids)
+  -- Labs parties only read the core contracts
+  forA_ (S.labsReaders w) \p -> do
+    core <- coreRolesOf p
+    forA_ core \(name, isSig, _) ->
+      S.assertTrue (S.shortName p <> " is not a signatory of core " <> name) (not isSig)
+  ops <- coreRolesOf w.ops
+  S.assertTrue "labs-ops reads the TCPI feed" (any (\(n, _, o) -> n == "TcpiFeed" && o) ops)

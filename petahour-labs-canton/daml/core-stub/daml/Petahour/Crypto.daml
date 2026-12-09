@@ -1,0 +1,181 @@
+-- | Federation keysets and on-ledger signature checks (BUILD_SPEC b.2).
+--
+-- Canton concept: since Daml-LF 2.3 (Canton 3.5.1+), `DA.Crypto.Text` offers stable
+-- builtins for SHA-256, Keccak-256 and secp256k1 ECDSA verification that can be called
+-- inside a choice or an `ensure` clause. This lets the ledger itself verify that a price
+-- print or a pod attestation was signed by a quorum of the Petahour federation, without
+-- trusting the submitting node (security control SC-04).
+--
+-- Encoding rules (cross-language contract with the Python side, BUILD_SPEC c.3):
+--   * every message is ASCII text; `toHex` turns its UTF-8 bytes into lowercase hex;
+--   * numbers are spelled with a fixed number of decimals (`showFixed8`), never `show`;
+--   * `sha256` / `keccak256` hash the DECODED bytes of their hex argument, so
+--     `sha256 (toHex t)` equals Python `hashlib.sha256(t.encode()).hexdigest()`;
+--   * `secp256k1 sig msgHex pk` SHA-256-hashes the decoded message and verifies a DER
+--     signature against an SPKI DER public key (both lowercase hex);
+--   * `secp256k1WithEcdsaOnly` takes an already-computed 32-byte digest instead.
+--
+-- Observed behaviour of the builtins (SDK 3.7.5, IDE ledger, 2026-12-07):
+--   * `secp256k1` ACCEPTS high-S signatures (S replaced by n - S); it does not enforce the
+--     low-S rule that Ethereum and Bitcoin use. Our signers always emit low-S, and the
+--     signature is bound to the message and keyset, so malleability cannot replay a print;
+--   * `sha256 ""` and `keccak256 ""` abort (empty text is not "hex"); see `sha256Hex`.
+module Petahour.Crypto
+  ( HexText
+  , Keyset(..)
+  , keysetText
+  , keysetHash
+  , validKeyset
+  , quorumOk
+  , quorumOkKeccak
+  , quorumWith
+  , verifySigWith
+  , isDerHex
+  , strictlyAscending
+  , sha256Text
+  , keccak256Text
+  , sha256Hex
+  , keccak256Hex
+  , showFixed
+  , showFixed8
+  , unixEpoch
+  , microsSinceEpoch
+  ) where
+
+import DA.Crypto.Text (BytesHex, PublicKeyHex, SignatureHex, sha256, keccak256, secp256k1, secp256k1WithEcdsaOnly, toHex, fromHex, isHex)
+import DA.Date (Month(..), datetime)
+import DA.List (unique, (!!))
+import DA.Numeric (shift)
+import qualified DA.Text as T
+import DA.Time (subTime, convertRelTimeToMicroseconds)
+
+-- | Lowercase hexadecimal text.
+type HexText = Text
+
+-- | An M-of-N signer set. `keys` are SPKI DER public keys in lowercase hex; a signature is
+-- referenced by its signer's index into `keys`.
+data Keyset = Keyset with
+    keysetId : Text
+    keys : [HexText]
+    threshold : Int
+  deriving (Eq, Show)
+
+-- | The canonical text that `keysetHash` hashes.
+keysetText : Keyset -> Text
+keysetText ks = "PETAHOUR-KEYSET-V1|" <> ks.keysetId <> "|" <> T.intercalate "," ks.keys <> "|t=" <> show ks.threshold
+
+-- | Hash that pins a keyset (for example in the Labs `OracleConfig`). Every signed message
+-- also embeds it, so a signature can never be replayed under another keyset.
+-- Golden value for keysetId "tcpi-fed-v1", threshold 2: ac3bc567...93d2a6 (BUILD_SPEC c.3).
+keysetHash : Keyset -> HexText
+keysetHash ks = sha256 (toHex (keysetText ks))
+
+-- | A keyset is usable when 1 <= threshold <= number of keys and the keys are distinct.
+validKeyset : Keyset -> Bool
+validKeyset ks = ks.threshold >= 1 && ks.threshold <= length ks.keys && unique ks.keys
+
+-- | `quorumOk msgHex sigs keyset`: true when the signatures prove a quorum of the keyset
+-- signed the (hex-encoded) message. Each signature is `(signerIndex, derSigHex)`. Rules:
+--   1. signer indexes strictly ascending (so duplicates and padding are impossible;
+--      Solidity's `Federation.verifyQuorum` uses ascending signer addresses the same way);
+--   2. every index within the keyset;
+--   3. the number of signatures that verify is at least the threshold.
+-- A malformed (non-DER) signature counts as invalid instead of aborting the transaction.
+quorumOk : HexText -> [(Int, HexText)] -> Keyset -> Bool
+quorumOk = quorumWith secp256k1
+
+-- | Same rules, but each signature is over the Keccak-256 digest of the message (the
+-- Ethereum convention), verified with `secp256k1WithEcdsaOnly`.
+quorumOkKeccak : HexText -> [(Int, HexText)] -> Keyset -> Bool
+quorumOkKeccak msgHex = quorumWith secp256k1WithEcdsaOnly (keccak256 msgHex)
+
+-- | Generic quorum check, parameterised by the verification primitive. Written with
+-- nested `if` so that later checks (which index into `keys`) only run when the earlier
+-- ones passed: Daml evaluates `let` bindings and function arguments strictly.
+quorumWith : (SignatureHex -> BytesHex -> PublicKeyHex -> Bool) -> HexText -> [(Int, HexText)] -> Keyset -> Bool
+quorumWith verify msgHex sigs ks =
+  if not (validKeyset ks) then False
+  else if not (strictlyAscending (map fst sigs)) then False
+  else if any (\(i, _) -> i < 0 || i >= length ks.keys) sigs then False
+  else length (filter (\(i, s) -> verifySigWith verify msgHex s (ks.keys !! i)) sigs) >= ks.threshold
+
+-- | Verify one signature, treating structurally invalid input as "not verified".
+-- (The stdlib verifiers call `error` on non-DER input, which would abort the transaction.)
+verifySigWith : (SignatureHex -> BytesHex -> PublicKeyHex -> Bool) -> BytesHex -> SignatureHex -> PublicKeyHex -> Bool
+verifySigWith verify msgHex sig pk =
+  if isEvenHex msgHex && isDerHex sig && isDerHex pk then verify sig msgHex pk else False
+
+-- | Same structural test as the stdlib's (unexported) `isDEREncoded`: even-length hex that
+-- starts with a DER SEQUENCE tag (0x30) whose short-form length matches the text length.
+isDerHex : Text -> Bool
+isDerHex t =
+  if T.length t < 4 || not (isEvenHex t) || T.substring 0 2 t /= "30" then False
+  else case (fromHex (T.substring 2 2 t) : Optional Int) of
+    Some len -> T.length t == 2 * (2 + len)
+    None -> False
+
+isEvenHex : Text -> Bool
+isEvenHex t = T.length t > 0 && T.length t % 2 == 0 && isHex t
+
+-- | True when every element is strictly smaller than the next one.
+strictlyAscending : [Int] -> Bool
+strictlyAscending (x :: y :: rest) = if x < y then strictlyAscending (y :: rest) else False
+strictlyAscending _ = True
+
+-- | SHA-256 of hex-encoded bytes. Same as `DA.Crypto.Text.sha256`, except that the empty
+-- input is allowed. Observed on SDK 3.7.5: the stdlib's `isHex ""` is False, so
+-- `sha256 ""` aborts with "Message argument is not a hex string"; the digest of the empty
+-- byte string is a published constant, so it is returned directly.
+sha256Hex : BytesHex -> HexText
+sha256Hex "" = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+sha256Hex h = sha256 h
+
+-- | Keccak-256 of hex-encoded bytes, with the empty input allowed (see `sha256Hex`).
+keccak256Hex : BytesHex -> HexText
+keccak256Hex "" = "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
+keccak256Hex h = keccak256 h
+
+-- | SHA-256 of the UTF-8 bytes of a text, as lowercase hex
+-- (= Python `hashlib.sha256(t.encode()).hexdigest()`).
+sha256Text : Text -> HexText
+sha256Text t = sha256Hex (toHex t)
+
+-- | Keccak-256 of the UTF-8 bytes of a text, as lowercase hex.
+-- keccak256Text "" == "c5d24601...5d85a470"; keccak256Text "abc" == "4e03657a...a12d6c45".
+keccak256Text : Text -> HexText
+keccak256Text t = keccak256Hex (toHex t)
+
+-- | Fixed-point text of an exact atom count: `showFixed 8 368000000.0 == "3.68000000"`.
+--
+-- Why this exists: signed messages are compared byte for byte with the Python signer, so
+-- every number must have ONE spelling. `show (3.68 : Numeric 8)` returns "3.68" on SDK
+-- 3.7.5 (trailing zeros are dropped; observed 2026-12-07), while the canonical TCPI message
+-- of BUILD_SPEC c.3 carries "answer=3.68000000" (Python `f"{x:.8f}"`). So the message
+-- builder formats the integer atoms itself.
+showFixed : Int -> Numeric 0 -> Text
+showFixed scale atoms =
+  let neg = atoms < 0.0
+      digits = intPart (if neg then negate atoms else atoms)
+      padded = T.implode (replicate (max 0 (scale + 1 - T.length digits)) "0") <> digits
+      cut = T.length padded - scale
+      body = if scale <= 0 then padded
+             else T.take cut padded <> "." <> T.drop cut padded
+  in (if neg then "-" else "") <> body
+  where
+    -- `show (n : Numeric 0)` is "123.0"; keep the integer digits only.
+    intPart n = case T.splitOn "." (show n) of
+      (i :: _) -> i
+      [] -> "0"
+
+-- | `showFixed` for 8-decimal values (TCPI answers): `showFixed8 3.68 == "3.68000000"`.
+showFixed8 : Numeric 8 -> Text
+showFixed8 x = showFixed 8 (shift x)
+
+-- | 1970-01-01T00:00:00Z.
+unixEpoch : Time
+unixEpoch = datetime 1970 Jan 1 0 0 0
+
+-- | Microseconds since the Unix epoch; the integer form used inside signed messages.
+-- 2027-01-04T00:00:00Z -> 1799020800000000 (BUILD_SPEC c.3).
+microsSinceEpoch : Time -> Int
+microsSinceEpoch t = convertRelTimeToMicroseconds (subTime t unixEpoch)
